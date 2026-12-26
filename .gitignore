@@ -1,0 +1,14 @@
+target/
+*.exe
+*.dll
+*.drift
+!Moonrise.drift
+selection.txt
+tools/steamcmd/
+tools/library.json
+tools/*.tmp
+tools/*.whl
+wallpapers/
+__pycache__/
+.env
+*.zip
