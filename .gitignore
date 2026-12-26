@@ -1,8 +1,8 @@
 target/
 *.exe
 *.dll
-*.drift
-!Moonrise.drift
+*.luma
+!Moonrise.luma
 selection.txt
 tools/steamcmd/
 tools/library.json

@@ -171,7 +171,7 @@ unsafe fn menu(h: HWND) {
             p.auto,
             p.custom,
             p.job.is_some(),
-            p.root.join("Mine.drift").exists(),
+            p.root.join("Mine.luma").exists(),
         )
     });
     let check = |yes| if yes { MF_CHECKED } else { 0 };
@@ -243,11 +243,8 @@ unsafe fn menu(h: HWND) {
 }
 unsafe fn select(h: HWND, custom: bool) {
     let root = state(|p| p.root.clone());
-    let Ok(clip) = Clip::open(&root.join(if custom {
-        "Mine.drift"
-    } else {
-        "Moonrise.drift"
-    })) else {
+    let Ok(clip) = Clip::open(&root.join(if custom { "Mine.luma" } else { "Moonrise.luma" }))
+    else {
         error("Could not read the loop. Choose a GIF or video again.");
         return;
     };
@@ -293,9 +290,9 @@ unsafe fn tick(h: HWND) {
         notify(h, NIM_MODIFY);
         let prepared = result.as_ref().is_ok_and(|s| s.success());
         let installed =
-            prepared && fs::rename(root.join("pending.drift"), root.join("Mine.drift")).is_ok();
+            prepared && fs::rename(root.join("pending.luma"), root.join("Mine.luma")).is_ok();
         if prepared && !installed {
-            let _ = fs::remove_file(root.join("pending.drift"));
+            let _ = fs::remove_file(root.join("pending.luma"));
         }
         report(installed);
         if installed {
@@ -498,7 +495,7 @@ fn main() {
             else {
                 std::process::exit(2)
             };
-            let dest = root.join("pending.drift");
+            let dest = root.join("pending.luma");
             if let Err(e) = import::encode(&root, &path, rate, seconds, &dest) {
                 let _ = fs::remove_file(dest);
                 std::process::exit(if e.kind() == std::io::ErrorKind::FileTooLarge {
@@ -543,13 +540,13 @@ fn main() {
         }
         let custom = fs::read_to_string(root.join("selection.txt")).is_ok_and(|s| s == "mine");
         let mine = if custom {
-            Clip::open(&root.join("Mine.drift")).ok()
+            Clip::open(&root.join("Mine.luma")).ok()
         } else {
             None
         };
         let custom = mine.is_some();
-        let Some(clip) = mine.or_else(|| Clip::open(&root.join("Moonrise.drift")).ok()) else {
-            error("Keep Moonrise.drift next to Luma.exe.");
+        let Some(clip) = mine.or_else(|| Clip::open(&root.join("Moonrise.luma")).ok()) else {
+            error("Keep Moonrise.luma next to Luma.exe.");
             return;
         };
         let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));

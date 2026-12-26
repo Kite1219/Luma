@@ -7,7 +7,7 @@ use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOpt
 use zune_jpeg::JpegDecoder;
 
 pub const LIMIT: usize = 2 * 1024 * 1024;
-pub const MAGIC: &[u8; 8] = b"DRIFT02\n";
+pub const MAGIC: &[u8; 8] = b"LUMA002\n";
 pub const START: u64 = 24;
 pub fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -147,7 +147,7 @@ mod tests {
     use super::*;
     #[test]
     fn loop_and_release() {
-        let mut a = Clip::open(Path::new("Moonrise.drift")).unwrap();
+        let mut a = Clip::open(Path::new("Moonrise.luma")).unwrap();
         let first = a.pixels.clone();
         a.release();
         assert_eq!(a.pixels.capacity() + a.packet.capacity(), 0);
