@@ -1,4 +1,4 @@
-# Luma · Animated wallpapers for Windows 11
+# Luma · Lightweight Live Wallpaper Engine for Windows 11
 
 **[Download for Windows x64](https://github.com/Kite1219/Luma/releases/latest/download/Luma-win-x64.zip)**  ·  [Watch the 8-second Moonrise loop](https://github.com/Kite1219/Luma/releases/download/v3.0.0/Moonrise.mp4)  ·  [Report an issue](https://github.com/Kite1219/Luma/issues)
 
