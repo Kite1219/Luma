@@ -10,7 +10,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     CombineModeReplace, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure,
     GdipCreateBitmapFromHBITMAP, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
     GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDisposeImage, GdipDrawImageRectI, GdipDrawPath, GdipFillPath, GdipResetClip,
+    GdipDisposeImage, GdipDrawImageRectI, GdipDrawLine, GdipDrawPath, GdipFillPath, GdipResetClip,
     GdipSetClipPath, GdipSetSmoothingMode, GpBrush, GpGraphics, GpImage, GpPath, GpPen,
     GpSolidFill, SmoothingModeAntiAlias, UnitPixel,
 };
@@ -23,33 +23,33 @@ pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
 }
 
-// Dark slate palette
-pub const COL_BG: COLORREF = rgb(12, 15, 24);
-pub const COL_SURFACE_ARGB: u32 = argb(255, 20, 24, 37);
-pub const COL_SURFACE_ALT_ARGB: u32 = argb(255, 29, 35, 52);
-pub const COL_SURFACE_HOVER_ARGB: u32 = argb(255, 35, 43, 57);
-pub const COL_SURFACE_SELECTED_ARGB: u32 = argb(255, 28, 43, 66);
-pub const COL_INPUT_BG: COLORREF = rgb(13, 16, 22);
-pub const COL_INPUT_BG_ARGB: u32 = argb(255, 13, 16, 22);
-pub const COL_BORDER_ARGB: u32 = argb(255, 44, 53, 69);
-pub const COL_BORDER_SUBTLE_ARGB: u32 = argb(255, 34, 41, 54);
-pub const COL_BORDER_FOCUS_ARGB: u32 = argb(255, 84, 89, 207);
-pub const COL_THUMB_BG_ARGB: u32 = argb(255, 14, 17, 23);
+// Charcoal surfaces and muted green accents
+pub const COL_BG: COLORREF = rgb(19, 20, 21);
+pub const COL_SURFACE_ARGB: u32 = argb(255, 25, 26, 28);
+pub const COL_SURFACE_ALT_ARGB: u32 = argb(255, 37, 39, 42);
+pub const COL_SURFACE_HOVER_ARGB: u32 = argb(255, 50, 53, 57);
+pub const COL_SURFACE_SELECTED_ARGB: u32 = argb(255, 41, 47, 50);
+pub const COL_INPUT_BG: COLORREF = rgb(32, 34, 36);
+pub const COL_INPUT_BG_ARGB: u32 = argb(255, 32, 34, 36);
+pub const COL_BORDER_ARGB: u32 = argb(255, 55, 58, 61);
+pub const COL_BORDER_SUBTLE_ARGB: u32 = argb(255, 41, 43, 45);
+pub const COL_BORDER_FOCUS_ARGB: u32 = argb(255, 145, 181, 173);
+pub const COL_THUMB_BG_ARGB: u32 = argb(255, 32, 34, 35);
 
-pub const COL_TEXT_PRIMARY: COLORREF = rgb(240, 244, 248);
-pub const COL_TEXT_SECONDARY: COLORREF = rgb(180, 190, 213);
-pub const COL_TEXT_MUTED: COLORREF = rgb(154, 164, 190);
+pub const COL_TEXT_PRIMARY: COLORREF = rgb(244, 244, 243);
+pub const COL_TEXT_SECONDARY: COLORREF = rgb(191, 194, 196);
+pub const COL_TEXT_MUTED: COLORREF = rgb(153, 158, 161);
 pub const COL_TEXT_WHITE: COLORREF = rgb(255, 255, 255);
 
-pub const COL_ACCENT_ARGB: u32 = argb(255, 84, 89, 207);
-pub const COL_ACCENT_HOVER_ARGB: u32 = argb(255, 102, 104, 224);
-pub const COL_ACCENT_PRESSED_ARGB: u32 = argb(255, 66, 65, 171);
-pub const COL_ACCENT_SOFT_ARGB: u32 = argb(255, 24, 42, 72);
-pub const COL_ACCENT_TEXT: COLORREF = rgb(155, 210, 255);
+pub const COL_ACCENT_ARGB: u32 = argb(255, 51, 105, 97);
+pub const COL_ACCENT_HOVER_ARGB: u32 = argb(255, 65, 124, 113);
+pub const COL_ACCENT_PRESSED_ARGB: u32 = argb(255, 40, 78, 72);
+pub const COL_ACCENT_SOFT_ARGB: u32 = argb(255, 32, 54, 49);
+pub const COL_ACCENT_TEXT: COLORREF = rgb(161, 217, 201);
 
-pub const COL_SUCCESS: COLORREF = rgb(52, 211, 153);
-pub const COL_SUCCESS_ARGB: u32 = argb(255, 34, 197, 94);
-pub const COL_SUCCESS_BG_ARGB: u32 = argb(255, 19, 43, 31);
+pub const COL_SUCCESS: COLORREF = rgb(162, 225, 196);
+pub const COL_SUCCESS_ARGB: u32 = argb(255, 116, 197, 168);
+pub const COL_SUCCESS_BG_ARGB: u32 = argb(255, 33, 56, 50);
 
 pub const COL_WARNING: COLORREF = rgb(251, 191, 36);
 pub const COL_WARNING_ARGB: u32 = argb(255, 245, 158, 11);
@@ -125,14 +125,14 @@ impl FontSet {
             )
         };
         Self {
-            title: create_font(18, dpi, FW_BOLD as i32),
-            heading: create_font(14, dpi, FW_SEMIBOLD as i32),
-            body: create_font(13, dpi, FW_NORMAL as i32),
-            body_bold: create_font(13, dpi, FW_BOLD as i32),
-            body_semi: create_font(13, dpi, FW_SEMIBOLD as i32),
-            small: create_font(12, dpi, FW_NORMAL as i32),
-            small_semi: create_font(12, dpi, FW_SEMIBOLD as i32),
-            micro: create_font(11, dpi, FW_MEDIUM as i32),
+            title: create_font(21, dpi, FW_SEMIBOLD as i32),
+            heading: create_font(16, dpi, FW_SEMIBOLD as i32),
+            body: create_font(14, dpi, FW_NORMAL as i32),
+            body_bold: create_font(14, dpi, FW_BOLD as i32),
+            body_semi: create_font(14, dpi, FW_SEMIBOLD as i32),
+            small: create_font(13, dpi, FW_NORMAL as i32),
+            small_semi: create_font(13, dpi, FW_SEMIBOLD as i32),
+            micro: create_font(12, dpi, FW_MEDIUM as i32),
             mono,
         }
     }
@@ -288,6 +288,30 @@ impl GpCanvas {
                     r * 2.0,
                 );
                 GdipDeleteBrush(brush as *mut GpBrush);
+            }
+        }
+    }
+
+    pub fn draw_checkmark(&self, rect: RECT, stroke_argb: u32, width: f32) {
+        let x = rect.left as f32;
+        let y = rect.top as f32;
+        let w = (rect.right - rect.left) as f32;
+        let h = (rect.bottom - rect.top) as f32;
+        if w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let x0 = x + w * 0.24;
+        let y0 = y + h * 0.52;
+        let x1 = x + w * 0.43;
+        let y1 = y + h * 0.72;
+        let x2 = x + w * 0.77;
+        let y2 = y + h * 0.30;
+        unsafe {
+            let mut pen: *mut GpPen = null_mut();
+            if GdipCreatePen1(stroke_argb, width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+                GdipDrawLine(self.gfx, pen, x0, y0, x1, y1);
+                GdipDrawLine(self.gfx, pen, x1, y1, x2, y2);
+                GdipDeletePen(pen);
             }
         }
     }

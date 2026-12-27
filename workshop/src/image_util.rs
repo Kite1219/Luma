@@ -95,7 +95,7 @@ impl Drop for OwnedBitmap {
     }
 }
 
-/// Bounded FIFO thumbnail cache keeping total decoded bitmap memory well under ~4 MB.
+/// Bounded bitmap cache. The Workshop allocates one slot per current page item.
 pub struct ThumbnailCache {
     max_entries: usize,
     entries: VecDeque<(String, OwnedBitmap)>,

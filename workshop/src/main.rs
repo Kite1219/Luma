@@ -5,6 +5,8 @@ mod config;
 mod image_util;
 mod library;
 mod parser;
+mod scroll;
+mod signin;
 mod steam_api;
 mod steamcmd;
 mod theme;

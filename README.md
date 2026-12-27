@@ -14,11 +14,11 @@ On my Windows 11 laptop, the Rust player peaked at **3.62 MiB of private residen
 2. Right-click the moon in the system tray and choose **Choose GIF or video**. Or find a video in the Workshop, download it and click **Use wallpaper**.
 3. Close the Workshop. Open Luma again to browse, or choose **Exit Luma** from the tray to restore your normal background.
 
-For offline playback of the bundled loop, launch `Luma.exe --tray`. For automatic startup, put a shortcut with that argument in `shell:startup`. The public ZIP makes no startup changes.
+For offline playback of the bundled loop, launch `Luma.exe --tray`. Toggle **Start with Windows** directly from Luma's system tray menu (the public ZIP makes no startup changes until you enable it).
 
 ## Pick the right loop
 
-Search the live Steam Workshop by topic, filter by resolution and content rating, or sort the current page by favorites, views, votes, subscriptions or size. Already have a link? Paste it into **Library**. The **Steam** button opens the original listing.
+Search the live Steam Workshop by topic, filter by resolution and content rating, or sort the current page by favorites, views, votes, subscriptions or size. Press **Ctrl+K** to focus search, or paste a Workshop link into **Library** (where you can also multi-select and bulk-delete wallpapers). The **Steam** button opens the original listing.
 
 ![Local video library with one-click playback and folder controls](docs/library.png)
 
@@ -41,7 +41,7 @@ To repeat the test, install Python and psutil. Start with automatic pause enable
 ## Before you download
 
 - Luma targets the primary monitor on Windows 11. Explorer updates can affect desktop integration. It plays videos and GIFs. Wallpaper Engine scene, web and application projects require their own runtimes.
-- Opening Workshop installs [SteamCMD](https://developer.valvesoftware.com/wiki/SteamCMD) locally if missing. Enter your password and Steam Guard code only in Valve's window. Access depends on your account and may require ownership. Anonymous downloads failed in testing. Signed-in downloads have not been verified for this release.
+- Opening Workshop installs [SteamCMD](https://developer.valvesoftware.com/wiki/SteamCMD) locally if missing. Sign in through Luma's built-in Steam dialog (forwards credentials locally to SteamCMD with no visible console window) and use **Sign out** anytime to clear saved sessions while keeping your wallpapers. Access depends on your account and may require ownership.
 - The first media import uses Windows PowerShell to fetch [imageio-ffmpeg for Windows](https://pypi.org/project/imageio-ffmpeg/0.8.2/) and checks the package and binary SHA-256 hashes. You can supply a compatible FFmpeg executable at `tools/ffmpeg.exe` instead.
 - The active personal loop is capped at 256 MiB. A replacement can temporarily use another 256 MiB. Downloaded originals and SteamCMD data are separate. Keep the working folder private after login because it can contain Steam session data.
 

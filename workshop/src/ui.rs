@@ -5,15 +5,17 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, UpdateWindow, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkColor, SetTextColor,
+    DeleteObject, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow, SelectObject, SetBkColor, SetTextColor, UpdateWindow,
     DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, HBRUSH, HDC, PAINTSTRUCT, SRCCOPY,
+    DT_WORDBREAK, HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -22,39 +24,42 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowPlacement, IsIconic, IsZoomed, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
-    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW,
-    MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW,
-    IDC_HAND, MB_ICONWARNING, MB_YESNO, MSG, SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME,
-    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    IsIconic, IsZoomed, LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    TranslateMessage, CREATESTRUCTW, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_READONLY, GWLP_USERDATA, IDC_ARROW, IDC_HAND, MB_ICONWARNING, MB_YESNO, MSG, SW_HIDE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSW, WPF_RESTORETOMAXIMIZED, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::browse_ui::{
     BrowseAction, BrowseDoneMsg, BrowseHit, BrowseState, BrowseThumbMsg, WM_APP_BROWSE_DONE,
     WM_APP_BROWSE_THUMB,
 };
-use crate::config::{centered_window_rect, clamp_window_rect, AppConfig, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
+use crate::config::{
+    centered_window_rect, clamp_window_rect, AppConfig, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
+};
 use crate::image_util::{
     decode_bytes_to_thumbnail, decode_file_to_thumbnail, OwnedBitmap, ThumbnailCache,
 };
-use crate::library::{find_existing_item_folder, scan_directory, WallpaperEntry};
+use crate::library::{find_existing_item_folder, scan_directory, LibSelection, WallpaperEntry};
 use crate::parser::{format_bytes, parse_workshop_input};
 use crate::steam_api::{download_bytes, fetch_workshop_details, WorkshopMetadata};
 use crate::steamcmd::{
     default_install_dir, detect_cached_steam_account, detect_steamcmd, download_workshop_item,
-    import_existing_folder, install_steamcmd, launch_interactive_login, workshop_content_dir,
-    DownloadError, DownloadOutcome, DownloadRequest,
+    import_existing_folder, install_steamcmd, workshop_content_dir, DownloadError, DownloadOutcome,
+    DownloadRequest,
 };
 use crate::theme::{
     draw_placeholder_thumb, draw_text, measure_text_width, point_in_rect, scale, to_wide, FontSet,
@@ -79,18 +84,17 @@ const WM_APP_IMPORT_DONE: u32 = WM_APP + 8;
 
 // Child control IDs
 const IDC_URL_EDIT: usize = 101;
-const IDC_PATH_EDIT: usize = 102;
 const IDC_LOG_EDIT: usize = 103;
 const IDC_SEARCH_EDIT: usize = 104;
 
 // Windows edit & mouse messages
 const EM_SETSEL: u32 = 0x00B1;
-const EM_SETCUEBANNER: u32 = 0x1501;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const CF_UNICODETEXT: u32 = 13;
 const TIMER_PROGRESS_ANIM: usize = 1;
 
 // Settings dialog control IDs
+const WM_SIGNED_IN: u32 = WM_APP + 80;
 const IDS_USER_EDIT: usize = 209;
 const IDS_SIGN_IN: usize = 210;
 const IDS_CANCEL: usize = 212;
@@ -115,11 +119,10 @@ enum HitId {
     None,
     TabDownloader,
     TabWorkshop,
-    SteamCmdPill,
+    AccountBtn,
     SettingsBtn,
     PasteBtn,
     FetchBtn,
-    BrowseBtn,
     OpenOutBtn,
     DownloadBtn,
     ToggleLogBtn,
@@ -127,9 +130,13 @@ enum HitId {
     PreviewOpenBtn,
     PreviewCopyIdBtn,
     RefreshLibBtn,
+    LibSelectAllBtn,
+    LibClearSelBtn,
+    LibBulkDeleteBtn,
     LogCopyBtn,
     LogClearBtn,
     LibRow(usize),
+    LibRowCheck(usize),
     LibRowFolder(usize),
     LibRowAction(usize), // Open for saved, Import for cache
     LibRowDelete(usize),
@@ -183,14 +190,12 @@ struct Layout {
     tab_group: RECT,
     tab_downloader: RECT,
     tab_workshop: RECT,
-    steamcmd_pill: RECT,
+    account_btn: RECT,
     settings_btn: RECT,
     input_card: RECT,
     url_box: RECT,
     paste_btn: RECT,
     fetch_btn: RECT,
-    path_box: RECT,
-    browse_btn: RECT,
     open_out_btn: RECT,
     download_btn: RECT,
     progress_bar: RECT,
@@ -219,7 +224,6 @@ impl Default for Layout {
 }
 
 struct AppState {
-    login: Option<std::process::Child>,
     pending: Option<(String, String, String, u64)>,
     applying: bool,
     hwnd: HWND,
@@ -230,7 +234,6 @@ struct AppState {
     surface_brush: HBRUSH,
 
     url_edit: HWND,
-    path_edit: HWND,
     log_edit: HWND,
     suppress_url_change: bool,
 
@@ -257,6 +260,7 @@ struct AppState {
     preview_thumb: Option<OwnedBitmap>,
     library: Vec<WallpaperEntry>,
     selected_lib_idx: Option<usize>,
+    lib_selection: LibSelection,
     thumb_cache: ThumbnailCache,
     inflight_thumbs: HashSet<String>,
     scroll_y: i32,
@@ -269,17 +273,9 @@ struct AppState {
     logs: Vec<String>,
     hovered: HitId,
     pressed: HitId,
+    drag_grab: Option<i32>,
     tracking_mouse: bool,
     settings_hwnd: HWND,
-}
-
-struct SettingsState {
-    main_hwnd: HWND,
-    dpi: u32,
-    _fonts: FontSet,
-    bg_brush: HBRUSH,
-    input_brush: HBRUSH,
-    user_edit: HWND,
 }
 
 fn try_set_window_theme(hwnd: HWND, sub_app_name: &str) {
@@ -431,11 +427,73 @@ pub fn run(hinstance: HINSTANCE) -> i32 {
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+            if !app.is_null() && !(*app).settings_hwnd.is_null() {
+                let dialog = (*app).settings_hwnd;
+                if msg.message == 0x100 && matches!(msg.wParam, 13 | 27) {
+                    let id = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(msg.hwnd)
+                        as usize;
+                    SendMessageW(
+                        dialog,
+                        WM_COMMAND,
+                        if msg.wParam == 27 || id == IDS_CANCEL {
+                            IDS_CANCEL
+                        } else {
+                            IDS_SIGN_IN
+                        },
+                        0,
+                    );
+                    continue;
+                }
+                if windows_sys::Win32::UI::WindowsAndMessaging::IsDialogMessageW(dialog, &msg) != 0
+                {
+                    continue;
+                }
+            }
+            if !app.is_null()
+                && (*app).settings_hwnd.is_null()
+                && msg.message == 0x100
+                && msg.wParam == 75
+                && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(17) < 0
+            {
+                (*app).switch_tab(ActiveTab::Workshop);
+                let edit = (*app).browse.search_edit;
+                SetFocus(edit);
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+                continue;
+            }
             if msg.message == 0x100 && msg.wParam == 13 {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
                 if !ptr.is_null() && msg.hwnd == (*ptr).browse.search_edit {
                     (*ptr).search();
                     continue;
+                }
+            }
+            if !app.is_null()
+                && (*app).settings_hwnd.is_null()
+                && (*app).active_tab == ActiveTab::Downloader
+                && msg.message == 0x100
+                && msg.hwnd != (*app).url_edit
+                && msg.hwnd != (*app).log_edit
+            {
+                if msg.wParam == 65 && GetKeyState(VK_CONTROL as i32) < 0 {
+                    if !(*app).library.is_empty() {
+                        (*app).lib_selection.select_all((*app).library.len());
+                        InvalidateRect(hwnd, null(), 0);
+                        continue;
+                    }
+                } else if msg.wParam == VK_ESCAPE as usize {
+                    if !(*app).lib_selection.is_empty() {
+                        (*app).lib_selection.clear();
+                        InvalidateRect(hwnd, null(), 0);
+                        continue;
+                    }
+                } else if msg.wParam == VK_DELETE as usize {
+                    if !(*app).lib_selection.is_empty() {
+                        (*app).delete_selected_wallpapers();
+                        InvalidateRect(hwnd, null(), 0);
+                        continue;
+                    }
                 }
             }
             TranslateMessage(&msg);
@@ -450,7 +508,12 @@ unsafe fn monitor_work_area_for_rect(r: RECT) -> (i32, i32, i32, i32) {
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
-        (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+        (
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right,
+            mi.rcWork.bottom,
+        )
     } else {
         (0, 0, 1920, 1040)
     }
@@ -461,7 +524,12 @@ unsafe fn primary_monitor_work_area() -> (i32, i32, i32, i32) {
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
-        (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+        (
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right,
+            mi.rcWork.bottom,
+        )
     } else {
         (0, 0, 1920, 1040)
     }
@@ -478,7 +546,13 @@ unsafe fn capture_window_bounds(hwnd: HWND) -> Option<(i32, i32, i32, i32, bool)
     if !zoomed && !iconic {
         let mut wr: RECT = std::mem::zeroed();
         if GetWindowRect(hwnd, &mut wr) != 0 {
-            return Some((wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, false));
+            return Some((
+                wr.left,
+                wr.top,
+                wr.right - wr.left,
+                wr.bottom - wr.top,
+                false,
+            ));
         }
     }
     if has_wp {
@@ -563,30 +637,7 @@ unsafe extern "system" fn main_wnd_proc(
             fonts.body as WPARAM,
             1,
         );
-        let url_cue = to_wide("Paste Steam Workshop link, WorkshopFetch URL, or item ID…");
-        SendMessageW(url_edit, EM_SETCUEBANNER, 1, url_cue.as_ptr() as LPARAM);
-
-        let path_edit = CreateWindowExW(
-            0,
-            edit_class.as_ptr(),
-            to_wide(&config.save_dir).as_ptr(),
-            ES_READONLY as u32 | WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            0,
-            0,
-            100,
-            24,
-            hwnd,
-            IDC_PATH_EDIT as _,
-            hinst,
-            null_mut(),
-        );
-        SendMessageW(
-            path_edit,
-            0x0030, /* WM_SETFONT */
-            fonts.body as WPARAM,
-            1,
-        );
-
+        windows_sys::Win32::UI::Shell::SetWindowSubclass(url_edit, Some(cue), 1, 0);
         let log_edit = CreateWindowExW(
             0,
             edit_class.as_ptr(),
@@ -633,16 +684,9 @@ unsafe extern "system" fn main_wnd_proc(
             fonts.body as WPARAM,
             1,
         );
-        let search_cue = to_wide("Search by title or theme, or paste a Steam Workshop link");
-        SendMessageW(
-            search_edit,
-            EM_SETCUEBANNER,
-            1,
-            search_cue.as_ptr() as LPARAM,
-        );
-
+        windows_sys::Win32::UI::Shell::SetWindowSubclass(search_edit, Some(cue), 2, 0);
         let init_status = if steamcmd_path.is_some() {
-            "Video wallpapers play in Luma. Select a preview for Steam details."
+            "Select a preview to open it on Steam."
         } else {
             "Preparing Steam automatically…"
         };
@@ -653,7 +697,6 @@ unsafe extern "system" fn main_wnd_proc(
         };
 
         let mut state = Box::new(AppState {
-            login: None,
             pending: None,
             applying: false,
             hwnd,
@@ -663,7 +706,6 @@ unsafe extern "system" fn main_wnd_proc(
             input_brush,
             surface_brush,
             url_edit,
-            path_edit,
             log_edit,
             suppress_url_change: false,
             config,
@@ -685,6 +727,7 @@ unsafe extern "system" fn main_wnd_proc(
             preview_thumb: None,
             library: Vec::new(),
             selected_lib_idx: None,
+            lib_selection: LibSelection::new(),
             thumb_cache: ThumbnailCache::new(36),
             inflight_thumbs: HashSet::new(),
             scroll_y: 0,
@@ -695,6 +738,7 @@ unsafe extern "system" fn main_wnd_proc(
             logs: Vec::new(),
             hovered: HitId::None,
             pressed: HitId::None,
+            drag_grab: None,
             tracking_mouse: false,
             settings_hwnd: null_mut(),
         });
@@ -711,10 +755,7 @@ unsafe extern "system" fn main_wnd_proc(
                 state.push_log(format!("Using saved Steam login: {acc}"));
             }
         } else {
-            state.push_log(
-                "SteamCMD not detected yet. Use 'Setup SteamCMD' to install from Valve."
-                    .to_string(),
-            );
+            state.push_log("Preparing Steam for downloads.".to_string());
         }
 
         state.recompute_layout();
@@ -756,20 +797,14 @@ unsafe extern "system" fn main_wnd_proc(
           InvalidateRect(hwnd,null(),0);
          }0
         }
+        n if n==WM_SIGNED_IN=>{
+          if let Some((id,app,title,size))=state.pending.take(){state.start_download_for_item(id,app,title,size);}
+          InvalidateRect(hwnd,null(),0);0
+        }
         0x0113 /* WM_TIMER */ => {
-        if wparam==2 && state.settings_hwnd.is_null() && state.active_tab==ActiveTab::Workshop && !state.browse.loading && state.browse.scroll_y==0 && state.browse.query.page==1 && !state.busy_download && windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd)==0 {
+        if wparam==2 && state.drag_grab.is_none() && state.settings_hwnd.is_null() && state.active_tab==ActiveTab::Workshop && !state.browse.loading && state.browse.scroll_y==0 && state.browse.query.page==1 && !state.busy_download && windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd)==0 {
           let txt=get_window_text(state.browse.search_edit);
           if txt.trim()==state.browse.query.search_text{state.browse.start_fetch(hwnd,state.config.default_app_id.clone(),txt,false);}
-        }
-        if wparam==3 && state.login.as_mut().is_some_and(|p|!matches!(p.try_wait(),Ok(None))){
-          windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(hwnd,3);
-          state.login=None;
-          state.cached_account=state.steamcmd_path.as_deref().and_then(detect_cached_steam_account);
-          if state.cached_account.is_some(){
-            state.set_status("Steam session detected.",StatusTone::Success);
-            if let Some((id,app,title,size))=state.pending.take(){state.start_download_for_item(id,app,title,size);}
-          }else{state.set_status("Steam did not save a session. Sign in to try again.",StatusTone::Warning);}
-          InvalidateRect(hwnd,null(),0);
         }
             if wparam == TIMER_PROGRESS_ANIM {
                 if (state.busy_download || state.busy_install) && state.progress_indeterminate {
@@ -786,6 +821,7 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_SIZE => {
+            if state.drag_grab.take().is_some(){ReleaseCapture();}
             state.recompute_layout();
             InvalidateRect(hwnd, null(), 0);
             0
@@ -797,7 +833,6 @@ unsafe extern "system" fn main_wnd_proc(
                 state.fonts.dispose();
                 state.fonts = FontSet::new(new_dpi);
                 SendMessageW(state.url_edit, 0x0030, state.fonts.body as WPARAM, 1);
-                SendMessageW(state.path_edit, 0x0030, state.fonts.body as WPARAM, 1);
                 SendMessageW(state.log_edit, 0x0030, state.fonts.mono as WPARAM, 1);
                 SendMessageW(state.browse.search_edit, 0x0030, state.fonts.body as WPARAM, 1);
                 state.thumb_cache.clear();
@@ -846,7 +881,18 @@ unsafe extern "system" fn main_wnd_proc(
             }
             0
         }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if state.drag_grab.take().is_some(){
+                InvalidateRect(hwnd,null(),0);
+                if msg==WM_CANCELMODE {ReleaseCapture();}
+            }
+            return DefWindowProcW(hwnd,msg,wparam,lparam)
+        }
         WM_MOUSEMOVE => {
+            if state.drag_grab.is_some(){
+                state.drag_to((lparam>>16) as i16 as i32);
+                return 0;
+            }
             if !state.tracking_mouse {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -908,6 +954,21 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
+            if let Some(bar)=state.scrollbar(){
+                let x=lparam as i16 as i32;
+                let y=(lparam>>16) as i16 as i32;
+                if bar.hit(x,y,state.dpi){
+                    state.pressed=HitId::None;state.browse.pressed=BrowseHit::None;
+                    state.hovered=HitId::None;state.browse.hovered=BrowseHit::None;
+                    let on_thumb=y>=bar.thumb.top && y<bar.thumb.bottom;
+                    let grab=if on_thumb{y-bar.thumb.top}else{(bar.thumb.bottom-bar.thumb.top)/2};
+                    state.drag_grab=Some(grab);
+                    if !on_thumb{state.drag_to(y);}
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd,null(),0);
+                    return 0;
+                }
+            }
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let hdr_hit = state.hit_test_header(x, y);
@@ -922,11 +983,21 @@ unsafe extern "system" fn main_wnd_proc(
                 } else {
                     hdr_hit
                 };
+                if state.pressed != HitId::None {
+                    SetFocus(hwnd);
+                }
             }
             InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_LBUTTONUP => {
+            if state.drag_grab.is_some(){
+                state.drag_to((lparam>>16) as i16 as i32);
+                state.drag_grab=None;
+                ReleaseCapture();
+                InvalidateRect(hwnd,null(),0);
+                return 0;
+            }
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let hdr_hit = state.hit_test_header(x, y);
@@ -978,6 +1049,7 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_MOUSEWHEEL => {
+            if state.drag_grab.is_some(){return 0;}
             let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
             let step = scale(56, state.dpi);
             if state.active_tab == ActiveTab::Workshop {
@@ -1146,7 +1218,7 @@ unsafe extern "system" fn main_wnd_proc(
                         .position(|e| e.item_id == outcome.item_id && !e.is_from_cache)
                     {
                         state.select_library_item(pos);
-                        state.set_status("Saved to your library. Select Use wallpaper to play a video.",StatusTone::Success);
+                        state.set_status("Saved to your library. Select Apply wallpaper to play a video.",StatusTone::Success);
                     }
                 }
                 Err(DownloadError::Cancelled) => {
@@ -1359,7 +1431,7 @@ impl AppState {
         let d = self.dpi;
         let w = rc.right.max(1);
         let h = rc.bottom.max(1);
-        let pad = scale(18, d);
+        let pad = scale(26, d);
         let inner_w = (w - pad * 2).max(200);
         let mut l = Layout {
             client_w: w,
@@ -1368,15 +1440,22 @@ impl AppState {
         };
 
         // Header
-        let header_h = scale(52, d);
+        let header_h = scale(66, d);
         l.header_rect = RECT {
             left: 0,
             top: 0,
             right: w,
             bottom: header_h,
         };
-        let settings_w = scale(84, d);
-        let pill_h = scale(30, d);
+        let settings_w = scale(
+            if self.cached_account.is_some() {
+                86
+            } else {
+                136
+            },
+            d,
+        );
+        let pill_h = scale(34, d);
         let pill_y = (header_h - pill_h) / 2;
         l.settings_btn = RECT {
             left: w - pad - settings_w,
@@ -1385,11 +1464,11 @@ impl AppState {
             bottom: pill_y + pill_h,
         };
         let pill_w = if self.active_login_label().is_some() {
-            scale(190, d)
+            scale(136, d)
         } else {
-            scale(148, d)
+            0
         };
-        l.steamcmd_pill = RECT {
+        l.account_btn = RECT {
             left: l.settings_btn.left - scale(8, d) - pill_w,
             top: pill_y,
             right: l.settings_btn.left - scale(8, d),
@@ -1428,9 +1507,7 @@ impl AppState {
         let input_h = scale(34, d);
         let row1_label_y = header_h + scale(10, d) + card_pad;
         let row1_y = row1_label_y + scale(18, d);
-        let row2_label_y = row1_y + input_h + scale(10, d);
-        let row2_y = row2_label_y + scale(18, d);
-        let row3_y = row2_y + input_h + scale(12, d);
+        let row3_y = row1_y + input_h + scale(12, d);
         let action_h = scale(36, d);
         let input_card_bottom = row3_y + action_h + card_pad;
         l.input_card = RECT {
@@ -1440,7 +1517,7 @@ impl AppState {
             bottom: input_card_bottom,
         };
 
-        let fetch_w = scale(74, d);
+        let fetch_w = scale(86, d);
         let paste_w = scale(68, d);
         let gap = scale(8, d);
         l.fetch_btn = RECT {
@@ -1460,27 +1537,6 @@ impl AppState {
             top: row1_y,
             right: l.paste_btn.left - gap,
             bottom: row1_y + input_h,
-        };
-
-        let open_out_w = scale(68, d);
-        let browse_w = scale(84, d);
-        l.open_out_btn = RECT {
-            left: l.input_card.right - card_pad - open_out_w,
-            top: row2_y,
-            right: l.input_card.right - card_pad,
-            bottom: row2_y + input_h,
-        };
-        l.browse_btn = RECT {
-            left: l.open_out_btn.left - gap - browse_w,
-            top: row2_y,
-            right: l.open_out_btn.left - gap,
-            bottom: row2_y + input_h,
-        };
-        l.path_box = RECT {
-            left: l.input_card.left + card_pad,
-            top: row2_y,
-            right: l.browse_btn.left - gap,
-            bottom: row2_y + input_h,
         };
 
         let dl_w = scale(168, d);
@@ -1596,6 +1652,11 @@ impl AppState {
             right: l.lib_card.right - card_pad,
             bottom: l.lib_card.top + scale(32, d),
         };
+        l.open_out_btn = RECT {
+            left: l.lib_refresh_btn.left - scale(116, d),
+            right: l.lib_refresh_btn.left - scale(8, d),
+            ..l.lib_refresh_btn
+        };
         let vp_top = (l.lib_card.top + scale(40, d)).min(l.lib_card.bottom);
         let vp_bottom = (l.lib_card.bottom - scale(8, d)).max(vp_top);
         l.lib_viewport = RECT {
@@ -1607,7 +1668,7 @@ impl AppState {
         l.lib_row_h = scale(74, d);
         l.lib_row_gap = scale(8, d);
         l.scrollbar_track = RECT {
-            left: l.lib_card.right - scale(10, d),
+            left: l.lib_card.right - scale(12, d),
             top: l.lib_viewport.top,
             right: l.lib_card.right - scale(4, d),
             bottom: l.lib_viewport.bottom,
@@ -1617,7 +1678,6 @@ impl AppState {
         let ex_pad = scale(10, d);
         let edit_h = scale(20, d);
         let url_ey = l.url_box.top + (input_h - edit_h) / 2 + scale(1, d);
-        let path_ey = l.path_box.top + (input_h - edit_h) / 2 + scale(1, d);
         let show_dl = self.active_tab == ActiveTab::Downloader;
         unsafe {
             if show_dl {
@@ -1629,16 +1689,7 @@ impl AppState {
                     edit_h,
                     1,
                 );
-                MoveWindow(
-                    self.path_edit,
-                    l.path_box.left + ex_pad,
-                    path_ey,
-                    (l.path_box.right - l.path_box.left - ex_pad * 2).max(20),
-                    edit_h,
-                    1,
-                );
                 ShowWindow(self.url_edit, SW_SHOW);
-                ShowWindow(self.path_edit, SW_SHOW);
                 if self.log_open {
                     MoveWindow(
                         self.log_edit,
@@ -1654,7 +1705,6 @@ impl AppState {
                 }
             } else {
                 ShowWindow(self.url_edit, SW_HIDE);
-                ShowWindow(self.path_edit, SW_HIDE);
                 ShowWindow(self.log_edit, SW_HIDE);
             }
         }
@@ -1667,6 +1717,41 @@ impl AppState {
         }
     }
 
+    fn scrollbar(&self) -> Option<crate::scroll::Scrollbar> {
+        let (track, y, max) = if self.active_tab == ActiveTab::Workshop {
+            if self.browse.loading || self.browse.error.is_some() {
+                return None;
+            }
+            (
+                self.browse.layout.scrollbar_track,
+                self.browse.scroll_y,
+                self.browse.max_scroll_y(),
+            )
+        } else {
+            (
+                self.layout.scrollbar_track,
+                self.scroll_y,
+                self.max_scroll_y(),
+            )
+        };
+        crate::scroll::Scrollbar::new(track, y, max, self.dpi)
+    }
+    fn drag_to(&mut self, y: i32) {
+        if let (Some(grab), Some(bar)) = (self.drag_grab, self.scrollbar()) {
+            let next = bar.offset(y, grab);
+            let current = if self.active_tab == ActiveTab::Workshop {
+                &mut self.browse.scroll_y
+            } else {
+                &mut self.scroll_y
+            };
+            if next != *current {
+                *current = next;
+                unsafe {
+                    InvalidateRect(self.hwnd, null(), 0);
+                }
+            }
+        }
+    }
     fn max_scroll_y(&self) -> i32 {
         let count = self.library.len() as i32;
         if count == 0 {
@@ -1677,7 +1762,64 @@ impl AppState {
         (total_h - view_h).max(0)
     }
 
-    fn row_rects(&self, idx: usize) -> (RECT, RECT, RECT, RECT) {
+    /// Returns optional rects for (Select all, Clear, Delete (N)) in the library header,
+    /// positioned right-to-left beside `open_out_btn`.
+    fn lib_header_buttons(&self) -> (Option<RECT>, Option<RECT>, Option<RECT>) {
+        if self.library.is_empty() {
+            return (None, None, None);
+        }
+        let d = self.dpi;
+        let gap = scale(8, d);
+        let top = self.layout.lib_refresh_btn.top;
+        let bottom = self.layout.lib_refresh_btn.bottom;
+        let mut cursor_right = self.layout.open_out_btn.left - gap;
+
+        let select_all = if !self.lib_selection.is_all_selected(self.library.len()) {
+            let w = scale(80, d);
+            let r = RECT {
+                left: cursor_right - w,
+                top,
+                right: cursor_right,
+                bottom,
+            };
+            cursor_right = r.left - gap;
+            Some(r)
+        } else {
+            None
+        };
+
+        let sel_count = self.lib_selection.len();
+        let clear_sel = if sel_count > 0 {
+            let w = scale(56, d);
+            let r = RECT {
+                left: cursor_right - w,
+                top,
+                right: cursor_right,
+                bottom,
+            };
+            cursor_right = r.left - gap;
+            Some(r)
+        } else {
+            None
+        };
+
+        let bulk_del = if sel_count > 0 {
+            let w = scale(104, d);
+            let r = RECT {
+                left: cursor_right - w,
+                top,
+                right: cursor_right,
+                bottom,
+            };
+            Some(r)
+        } else {
+            None
+        };
+
+        (select_all, clear_sel, bulk_del)
+    }
+
+    fn row_rects(&self, idx: usize) -> (RECT, RECT, RECT, RECT, RECT) {
         let d = self.dpi;
         let vp = self.layout.lib_viewport;
         let top = vp.top + (idx as i32) * (self.layout.lib_row_h + self.layout.lib_row_gap)
@@ -1687,6 +1829,12 @@ impl AppState {
             top: top + scale(1, d),
             right: vp.right - scale(5, d),
             bottom: top + self.layout.lib_row_h - scale(1, d),
+        };
+        let check = RECT {
+            left: row.left + scale(4, d),
+            top: row.top,
+            right: row.left + scale(36, d),
+            bottom: row.bottom,
         };
         let bh = scale(26, d);
         let by = row.top + (self.layout.lib_row_h - bh) / 2;
@@ -1709,7 +1857,7 @@ impl AppState {
             right: folder.left - scale(6, d),
             bottom: by + bh,
         };
-        (row, action, folder, del)
+        (row, check, action, folder, del)
     }
 
     fn switch_tab(&mut self, tab: ActiveTab) {
@@ -1738,8 +1886,8 @@ impl AppState {
         if point_in_rect(x, y, l.tab_workshop) {
             return HitId::TabWorkshop;
         }
-        if point_in_rect(x, y, l.steamcmd_pill) {
-            return HitId::SteamCmdPill;
+        if point_in_rect(x, y, l.account_btn) {
+            return HitId::AccountBtn;
         }
         if point_in_rect(x, y, l.settings_btn) {
             return HitId::SettingsBtn;
@@ -1753,8 +1901,8 @@ impl AppState {
             return hdr;
         }
         let l = &self.layout;
-        if point_in_rect(x, y, l.steamcmd_pill) {
-            return HitId::SteamCmdPill;
+        if point_in_rect(x, y, l.account_btn) {
+            return HitId::AccountBtn;
         }
         if point_in_rect(x, y, l.settings_btn) {
             return HitId::SettingsBtn;
@@ -1764,9 +1912,6 @@ impl AppState {
         }
         if point_in_rect(x, y, l.fetch_btn) {
             return HitId::FetchBtn;
-        }
-        if point_in_rect(x, y, l.browse_btn) {
-            return HitId::BrowseBtn;
         }
         if point_in_rect(x, y, l.open_out_btn) {
             return HitId::OpenOutBtn;
@@ -1797,6 +1942,16 @@ impl AppState {
         if point_in_rect(x, y, l.lib_refresh_btn) {
             return HitId::RefreshLibBtn;
         }
+        let (select_all_r, clear_sel_r, bulk_del_r) = self.lib_header_buttons();
+        if bulk_del_r.is_some_and(|r| point_in_rect(x, y, r)) {
+            return HitId::LibBulkDeleteBtn;
+        }
+        if clear_sel_r.is_some_and(|r| point_in_rect(x, y, r)) {
+            return HitId::LibClearSelBtn;
+        }
+        if select_all_r.is_some_and(|r| point_in_rect(x, y, r)) {
+            return HitId::LibSelectAllBtn;
+        }
         if self.log_open {
             if point_in_rect(x, y, l.log_copy_btn) {
                 return HitId::LogCopyBtn;
@@ -1807,7 +1962,7 @@ impl AppState {
         }
         if point_in_rect(x, y, l.lib_viewport) {
             for idx in 0..self.library.len() {
-                let (row, action, folder, del) = self.row_rects(idx);
+                let (row, check, action, folder, del) = self.row_rects(idx);
                 if row.bottom < l.lib_viewport.top || row.top > l.lib_viewport.bottom {
                     continue;
                 }
@@ -1819,6 +1974,9 @@ impl AppState {
                 }
                 if point_in_rect(x, y, action) {
                     return HitId::LibRowAction(idx);
+                }
+                if point_in_rect(x, y, check) {
+                    return HitId::LibRowCheck(idx);
                 }
                 if point_in_rect(x, y, row) {
                     return HitId::LibRow(idx);
@@ -1876,19 +2034,58 @@ impl AppState {
         }
     }
 
+    fn confirm_sign_out(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2};
+        if self.busy_download || self.busy_install || !self.settings_hwnd.is_null() {
+            self.set_status(
+                "Finish or cancel the current Steam task before signing out.",
+                StatusTone::Warning,
+            );
+            return;
+        }
+        let answer = unsafe {
+            MessageBoxW(self.hwnd,
+            to_wide("Sign out of Steam in Luma?\n\nThis clears all saved Steam logins in Luma. Your wallpapers and the Steam desktop app will stay as they are.").as_ptr(),
+            to_wide("Luma · Sign out").as_ptr(),MB_YESNO|MB_DEFBUTTON2)
+        };
+        if answer != IDYES {
+            return;
+        }
+        if crate::steamcmd::sign_out().is_err() {
+            self.set_status(
+                "Could not clear the saved login. Close SteamCMD and check folder permissions.",
+                StatusTone::Error,
+            );
+            return;
+        }
+        self.cached_account = None;
+        self.config.steam_username = None;
+        self.pending = None;
+        self.active_download_id = None;
+        self.progress_fraction = 0.0;
+        self.logs.clear();
+        unsafe {
+            SetWindowTextW(self.log_edit, to_wide("").as_ptr());
+        }
+        self.config.save();
+        self.hovered = HitId::None;
+        self.recompute_layout();
+        self.set_status(
+            "Signed out of Steam in Luma. You can still browse and use saved wallpapers.",
+            StatusTone::Success,
+        );
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
     fn handle_click(&mut self, hit: HitId) {
         match hit {
             HitId::None => {}
             HitId::TabDownloader => self.switch_tab(ActiveTab::Downloader),
             HitId::TabWorkshop => self.switch_tab(ActiveTab::Workshop),
-            HitId::SteamCmdPill => {
-                if self.steamcmd_path.is_some() {
-                    self.open_settings_dialog();
-                } else {
-                    self.start_install_steamcmd();
-                }
-            }
-            HitId::SettingsBtn => {
+            HitId::SettingsBtn if self.active_login_label().is_some() => self.confirm_sign_out(),
+            HitId::AccountBtn | HitId::SettingsBtn => {
                 self.pending = None;
                 self.open_settings_dialog();
             }
@@ -1923,7 +2120,6 @@ impl AppState {
                     );
                 }
             }
-            HitId::BrowseBtn => self.refresh_library(),
             HitId::OpenOutBtn => {
                 let dir = self.config.save_path_buf();
                 let _ = std::fs::create_dir_all(&dir);
@@ -1988,6 +2184,15 @@ impl AppState {
                 self.refresh_library();
                 self.set_status("Library refreshed.", StatusTone::Neutral);
             }
+            HitId::LibSelectAllBtn => {
+                self.lib_selection.select_all(self.library.len());
+            }
+            HitId::LibClearSelBtn => {
+                self.lib_selection.clear();
+            }
+            HitId::LibBulkDeleteBtn => {
+                self.delete_selected_wallpapers();
+            }
             HitId::LogCopyBtn => {
                 write_clipboard_text(self.hwnd, &self.logs.join("\r\n"));
                 self.set_status("Copied activity log to clipboard.", StatusTone::Success);
@@ -1998,8 +2203,39 @@ impl AppState {
                     SetWindowTextW(self.log_edit, to_wide("").as_ptr());
                 }
             }
+            HitId::LibRowCheck(idx) => {
+                let shift_down = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
+                if shift_down {
+                    self.lib_selection.select_range(
+                        idx,
+                        self.library.len(),
+                        self.selected_lib_idx,
+                        true,
+                    );
+                } else {
+                    self.lib_selection.toggle(idx, self.library.len());
+                }
+            }
             HitId::LibRow(idx) => {
-                self.select_library_item(idx);
+                let ctrl_down = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
+                let shift_down = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
+                if shift_down {
+                    self.lib_selection.select_range(
+                        idx,
+                        self.library.len(),
+                        self.selected_lib_idx,
+                        ctrl_down,
+                    );
+                    self.select_library_item(idx);
+                } else if ctrl_down {
+                    let now_selected = self.lib_selection.toggle(idx, self.library.len());
+                    if now_selected {
+                        self.select_library_item(idx);
+                    }
+                } else {
+                    self.select_library_item(idx);
+                    self.lib_selection.set_anchor(idx, self.library.len());
+                }
             }
             HitId::LibRowFolder(idx) => {
                 if let Some(entry) = self.library.get(idx) {
@@ -2058,6 +2294,103 @@ impl AppState {
                     }
                 }
             }
+        }
+    }
+
+    fn delete_selected_wallpapers(&mut self) {
+        let entries: Vec<WallpaperEntry> = self
+            .lib_selection
+            .indices()
+            .into_iter()
+            .filter_map(|i| self.library.get(i).cloned())
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let count = entries.len();
+        let total_bytes: u64 = entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+        let mut preview_names = String::new();
+        for entry in entries.iter().take(5) {
+            preview_names.push_str(&format!("• {}\n", entry.title));
+        }
+        if count > 5 {
+            preview_names.push_str(&format!("… and {} more\n", count - 5));
+        }
+        let body = if count == 1 {
+            format!(
+                "Delete this wallpaper folder permanently? ({})\n\n{}\n{}",
+                format_bytes(total_bytes),
+                entries[0].title,
+                entries[0].folder.display()
+            )
+        } else {
+            format!(
+                "Delete {} selected wallpapers permanently? ({})\n\n{}\nThis removes their folders from disk.",
+                count,
+                format_bytes(total_bytes),
+                preview_names
+            )
+        };
+        let msg = to_wide(&body);
+        let title = to_wide(if count == 1 {
+            "Delete Wallpaper"
+        } else {
+            "Delete Selected Wallpapers"
+        });
+        let resp = unsafe {
+            MessageBoxW(
+                self.hwnd,
+                msg.as_ptr(),
+                title.as_ptr(),
+                MB_YESNO | MB_ICONWARNING,
+            )
+        };
+        if resp != 6
+        /* IDYES */
+        {
+            return;
+        }
+
+        let mut deleted = 0usize;
+        let mut failed = 0usize;
+        for entry in &entries {
+            match std::fs::remove_dir_all(&entry.folder) {
+                Ok(_) => {
+                    deleted += 1;
+                    self.push_log(format!("Deleted {}", entry.folder.display()));
+                    if matches!(&self.preview, PreviewSource::Local(p) if p.folder == entry.folder)
+                    {
+                        self.preview = PreviewSource::None;
+                        self.preview_thumb = None;
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    self.push_log(format!(
+                        "Failed to delete {}: {e}",
+                        entry.folder.display()
+                    ));
+                }
+            }
+        }
+
+        self.lib_selection.clear();
+        self.selected_lib_idx = None;
+        self.refresh_library();
+
+        if failed == 0 {
+            let noun = if deleted == 1 { "wallpaper" } else { "wallpapers" };
+            self.set_status(
+                &format!("Deleted {deleted} {noun}."),
+                StatusTone::Neutral,
+            );
+        } else {
+            self.set_status(
+                &format!("Deleted {deleted}, failed {failed} (see Activity Log)."),
+                StatusTone::Error,
+            );
         }
     }
 
@@ -2212,7 +2545,7 @@ impl AppState {
             self.start_install_steamcmd();
             return;
         };
-        if self.login.is_some() {
+        if !self.settings_hwnd.is_null() {
             self.set_status("Complete Steam sign-in first.", StatusTone::Info);
             return;
         }
@@ -2327,6 +2660,10 @@ impl AppState {
             }
         }
 
+        let old_paths: Vec<PathBuf> = self.library.iter().map(|e| e.folder.clone()).collect();
+        let new_paths: Vec<PathBuf> = items.iter().map(|e| e.folder.clone()).collect();
+        self.lib_selection.retain_by_paths(&old_paths, &new_paths);
+
         self.library = items;
         if let Some(sel) = self.selected_lib_idx {
             if sel >= self.library.len() {
@@ -2375,7 +2712,7 @@ impl AppState {
     }
 
     fn open_settings_dialog(&mut self) {
-        if self.login.is_some() || self.busy_download || self.busy_install {
+        if self.busy_download || self.busy_install {
             return;
         }
         if self.steamcmd_path.is_none() {
@@ -2387,11 +2724,11 @@ impl AppState {
             return;
         }
         let class_name = to_wide("LumaWorkshopSettings");
-        let title = to_wide("Luma  •  Steam sign-in");
+        let title = to_wide("Luma  ·  Steam");
         let hinst = unsafe { GetModuleHandleW(null()) };
         let d = self.dpi;
-        let dw = scale(500, d);
-        let dh = scale(244, d);
+        let dw = scale(458, d);
+        let dh = scale(358, d);
         let mut pr = RECT {
             left: 0,
             top: 0,
@@ -2420,7 +2757,13 @@ impl AppState {
         };
         if !hwnd.is_null() {
             self.settings_hwnd = hwnd;
-            unsafe { EnableWindow(self.hwnd, 0) };
+            unsafe {
+                EnableWindow(self.hwnd, 0);
+                SetFocus(windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                    hwnd,
+                    IDS_USER_EDIT as _,
+                ));
+            };
         }
     }
 
@@ -2481,7 +2824,7 @@ impl AppState {
                         && !self.busy_install
                         && self.status_text.starts_with("Ready — paste")
                     {
-                        "Click Download on any wallpaper — saves straight to your folder."
+                        "Downloads appear in your library."
                     } else {
                         self.status_text.as_str()
                     };
@@ -2501,6 +2844,9 @@ impl AppState {
                         status_col,
                     );
                 }
+                if let Some(bar) = self.scrollbar() {
+                    bar.draw(&canvas, d, self.drag_grab.is_some());
+                }
             }
 
             BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
@@ -2512,7 +2858,7 @@ impl AppState {
 
     fn paint_header(&self, hdc: HDC, canvas: &GpCanvas, d: u32) {
         let l = &self.layout;
-        let pad = scale(18, d);
+        let pad = scale(26, d);
         let logo_sz = scale(28, d);
         let logo_y = (l.header_rect.bottom - logo_sz) / 2;
         unsafe {
@@ -2534,7 +2880,7 @@ impl AppState {
         let title_rect = RECT {
             left: title_x,
             top: 0,
-            right: l.steamcmd_pill.left - scale(12, d),
+            right: l.account_btn.left - scale(12, d),
             bottom: l.header_rect.bottom,
         };
         draw_text(
@@ -2546,133 +2892,75 @@ impl AppState {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // Keep the live catalog first.
-        canvas.fill_stroke_round_rect(
-            l.tab_group,
-            scale(8, d) as f32,
-            COL_INPUT_BG_ARGB,
-            COL_BORDER_SUBTLE_ARGB,
-            1.0,
-        );
-        let draw_tab = |rect: RECT, label: &str, active: bool, hovered: bool| {
-            if active {
-                canvas.fill_round_rect(rect, scale(6, d) as f32, COL_ACCENT_ARGB);
-            } else if hovered {
-                canvas.fill_round_rect(rect, scale(6, d) as f32, COL_SURFACE_HOVER_ARGB);
-            }
+        for (rect, label, tab, hit) in [
+            (
+                l.tab_workshop,
+                "Workshop",
+                ActiveTab::Workshop,
+                HitId::TabWorkshop,
+            ),
+            (
+                l.tab_downloader,
+                "Library",
+                ActiveTab::Downloader,
+                HitId::TabDownloader,
+            ),
+        ] {
+            let active = self.active_tab == tab;
             draw_text(
                 hdc,
-                self.fonts.small_semi,
+                self.fonts.body_semi,
                 label,
                 rect,
-                if active {
-                    COL_TEXT_WHITE
-                } else if hovered {
+                if active || self.hovered == hit {
                     COL_TEXT_PRIMARY
                 } else {
-                    COL_TEXT_SECONDARY
+                    COL_TEXT_MUTED
                 },
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
-        };
-        draw_tab(
-            l.tab_downloader,
-            "Library",
-            self.active_tab == ActiveTab::Downloader,
-            self.hovered == HitId::TabDownloader,
-        );
-        draw_tab(
-            l.tab_workshop,
-            "Workshop",
-            self.active_tab == ActiveTab::Workshop,
-            self.hovered == HitId::TabWorkshop,
-        );
-
-        // SteamCMD status pill
-        let has_sc = self.steamcmd_path.is_some();
-        let pill_hov = self.hovered == HitId::SteamCmdPill;
-        let ready_label = if let Some(acc) = self.active_login_label() {
-            format!("Steam · {acc}")
-        } else {
-            "Not signed in".to_string()
-        };
-        let (pill_bg, dot_col, text_col, label) = if has_sc && self.active_login_label().is_none() {
-            (
-                COL_SURFACE_ALT_ARGB,
-                COL_ACCENT_ARGB,
-                COL_TEXT_SECONDARY,
-                ready_label.as_str(),
-            )
-        } else if has_sc {
-            (
-                if pill_hov {
-                    COL_SURFACE_HOVER_ARGB
-                } else {
-                    COL_SUCCESS_BG_ARGB
-                },
-                COL_SUCCESS_ARGB,
-                COL_SUCCESS,
-                ready_label.as_str(),
-            )
-        } else {
-            (
-                if pill_hov {
-                    COL_SURFACE_HOVER_ARGB
-                } else {
-                    COL_WARNING_BG_ARGB
-                },
-                COL_WARNING_ARGB,
-                COL_WARNING,
-                "Preparing Steam",
-            )
-        };
-        canvas.fill_stroke_round_rect(
-            l.steamcmd_pill,
-            scale(15, d) as f32,
-            pill_bg,
-            if has_sc {
-                COL_BORDER_SUBTLE_ARGB
-            } else {
-                COL_WARNING_ARGB
-            },
-            1.0,
-        );
-        canvas.fill_circle(
-            (l.steamcmd_pill.left + scale(14, d)) as f32,
-            ((l.steamcmd_pill.top + l.steamcmd_pill.bottom) / 2) as f32,
-            scale(4, d) as f32,
-            dot_col,
-        );
-        let pill_txt = RECT {
-            left: l.steamcmd_pill.left + scale(24, d),
-            top: l.steamcmd_pill.top,
-            right: l.steamcmd_pill.right - scale(8, d),
-            bottom: l.steamcmd_pill.bottom,
-        };
-        draw_text(
-            hdc,
-            self.fonts.small_semi,
-            label,
-            pill_txt,
-            text_col,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-
-        // Settings button
+            if active {
+                let width = measure_text_width(hdc, self.fonts.body_semi, label);
+                let x = (rect.left + rect.right - width) / 2;
+                canvas.fill_round_rect(
+                    RECT {
+                        left: x,
+                        top: l.header_rect.bottom - scale(3, d),
+                        right: x + width,
+                        bottom: l.header_rect.bottom,
+                    },
+                    1.,
+                    crate::theme::argb(255, 155, 213, 194),
+                );
+            }
+        }
+        let signed = self.active_login_label().is_some();
+        if signed {
+            self.draw_secondary_button(
+                hdc,
+                canvas,
+                l.account_btn,
+                "Steam account",
+                self.hovered == HitId::AccountBtn,
+                self.pressed == HitId::AccountBtn,
+                d,
+            );
+        }
         self.draw_secondary_button(
             hdc,
             canvas,
             l.settings_btn,
-            if self.cached_account.is_some() {
-                "Account"
+            if self.busy_install {
+                "Setting up…"
+            } else if signed {
+                "Sign out"
             } else {
-                "Sign in"
+                "Sign in to Steam"
             },
             self.hovered == HitId::SettingsBtn,
             self.pressed == HitId::SettingsBtn,
             d,
         );
-
         // Bottom hairline divider
         canvas.fill_round_rect(
             RECT {
@@ -2696,7 +2984,6 @@ impl AppState {
             1.0,
         );
 
-        let card_pad = scale(14, d);
         let lbl1 = RECT {
             left: l.url_box.left,
             top: l.url_box.top - scale(18, d),
@@ -2706,26 +2993,11 @@ impl AppState {
         draw_text(
             hdc,
             self.fonts.micro,
-            "WORKSHOP URL OR ITEM ID",
+            "Add from Steam Workshop",
             lbl1,
             COL_TEXT_SECONDARY,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
-        let hint1 = RECT {
-            left: l.input_card.left + card_pad + scale(200, d),
-            top: lbl1.top,
-            right: l.input_card.right - card_pad,
-            bottom: lbl1.bottom,
-        };
-        draw_text(
-            hdc,
-            self.fonts.micro,
-            "Paste a Workshop link to see the preview",
-            hint1,
-            COL_TEXT_MUTED,
-            windows_sys::Win32::Graphics::Gdi::DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-        );
-
         canvas.fill_stroke_round_rect(
             l.url_box,
             scale(7, d) as f32,
@@ -2750,49 +3022,9 @@ impl AppState {
             hdc,
             canvas,
             l.fetch_btn,
-            if self.fetching_meta { "…" } else { "Fetch" },
+            if self.fetching_meta { "…" } else { "Preview" },
             self.hovered == HitId::FetchBtn,
             self.pressed == HitId::FetchBtn,
-            d,
-        );
-
-        let lbl2 = RECT {
-            left: l.path_box.left,
-            top: l.path_box.top - scale(18, d),
-            right: l.path_box.right,
-            bottom: l.path_box.top - scale(2, d),
-        };
-        draw_text(
-            hdc,
-            self.fonts.micro,
-            "LOCAL LIBRARY",
-            lbl2,
-            COL_TEXT_SECONDARY,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-        canvas.fill_stroke_round_rect(
-            l.path_box,
-            scale(7, d) as f32,
-            COL_INPUT_BG_ARGB,
-            COL_BORDER_ARGB,
-            1.0,
-        );
-        self.draw_secondary_button(
-            hdc,
-            canvas,
-            l.browse_btn,
-            "Rescan",
-            self.hovered == HitId::BrowseBtn,
-            self.pressed == HitId::BrowseBtn,
-            d,
-        );
-        self.draw_secondary_button(
-            hdc,
-            canvas,
-            l.open_out_btn,
-            "Open",
-            self.hovered == HitId::OpenOutBtn,
-            self.pressed == HitId::OpenOutBtn,
             d,
         );
 
@@ -2833,7 +3065,9 @@ impl AppState {
         // Progress bar
         let pb = l.progress_bar;
         let pr = scale(4, d) as f32;
-        canvas.fill_round_rect(pb, pr, COL_INPUT_BG_ARGB);
+        if is_busy {
+            canvas.fill_round_rect(pb, pr, COL_INPUT_BG_ARGB);
+        }
         if self.progress_indeterminate && is_busy {
             let track_w = (pb.right - pb.left).max(1);
             let seg_w = (track_w / 3).max(scale(44, d)).min(track_w);
@@ -2882,14 +3116,22 @@ impl AppState {
         };
         let st_rect = RECT {
             left: pb.left,
-            top: pb.bottom + scale(4, d),
+            top: if is_busy {
+                pb.bottom + scale(4, d)
+            } else {
+                l.download_btn.top
+            },
             right: pb.right,
             bottom: l.download_btn.bottom,
         };
         draw_text(
             hdc,
             self.fonts.small,
-            &self.status_text,
+            if matches!(self.status_tone, StatusTone::Neutral) {
+                "Paste a link to preview a wallpaper."
+            } else {
+                &self.status_text
+            },
             st_rect,
             st_color,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -2946,7 +3188,7 @@ impl AppState {
                 draw_text(
                     hdc,
                     self.fonts.heading,
-                    "Paste a Workshop link to preview & download",
+                    "Preview a wallpaper",
                     RECT {
                         left: info_x,
                         top: l.preview_thumb.top + scale(22, d),
@@ -2959,7 +3201,7 @@ impl AppState {
                 draw_text(
                     hdc,
                     self.fonts.small,
-                    "Works with Steam Community links, WorkshopFetch download URLs, or SteamCMD commands. Everything runs silently without opening a terminal.",
+                    "Paste a Workshop link above, or select a wallpaper from your library.",
                     RECT {
                         left: info_x,
                         top: l.preview_thumb.top + scale(52, d),
@@ -2988,7 +3230,7 @@ impl AppState {
                     meta.tags.first().map(String::as_str),
                     &meta.description,
                     if self.preview_local_folder().is_some() {
-                        ("Use wallpaper", Some("In Local Files"))
+                        ("Apply wallpaper", Some("In Local Files"))
                     } else {
                         ("Open on Steam", None)
                     },
@@ -3001,7 +3243,7 @@ impl AppState {
                 } else if entry.is_from_cache {
                     "Move to Folder"
                 } else {
-                    "Use wallpaper"
+                    "Apply wallpaper"
                 };
                 let status_pill = if entry.is_from_cache {
                     Some("SteamCMD Cache")
@@ -3172,7 +3414,7 @@ impl AppState {
                 hdc,
                 canvas,
                 l.preview_folder_btn,
-                "Open Folder",
+                "Open folder",
                 self.hovered == HitId::PreviewFolderBtn,
                 self.pressed == HitId::PreviewFolderBtn,
                 d,
@@ -3202,7 +3444,6 @@ impl AppState {
         let lib_refresh_btn = self.layout.lib_refresh_btn;
         let lib_viewport = self.layout.lib_viewport;
         let lib_row_h = self.layout.lib_row_h;
-        let scrollbar_track = self.layout.scrollbar_track;
 
         canvas.fill_stroke_round_rect(
             lib_card,
@@ -3212,15 +3453,73 @@ impl AppState {
             1.0,
         );
 
-        let header_lbl = format!("WALLPAPERS ({})", self.library.len());
+        let (select_all_r, clear_sel_r, bulk_del_r) = self.lib_header_buttons();
+        let leftmost_btn_x = bulk_del_r
+            .or(clear_sel_r)
+            .or(select_all_r)
+            .map(|r| r.left)
+            .unwrap_or(self.layout.open_out_btn.left);
+        let header_text_rect = RECT {
+            right: (leftmost_btn_x - scale(10, d)).max(lib_header.left + scale(40, d)),
+            ..lib_header
+        };
+        let sel_count = self.lib_selection.len();
+        let header_lbl = if sel_count > 0 {
+            let sel_bytes = self.lib_selection.total_selected_bytes(&self.library);
+            format!(
+                "My wallpapers   ·   {}   ·   {} selected ({})",
+                self.library.len(),
+                sel_count,
+                format_bytes(sel_bytes)
+            )
+        } else {
+            format!("My wallpapers   ·   {}", self.library.len())
+        };
         draw_text(
             hdc,
-            self.fonts.micro,
+            self.fonts.body_semi,
             &header_lbl,
-            lib_header,
-            COL_TEXT_SECONDARY,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            header_text_rect,
+            if sel_count > 0 {
+                COL_ACCENT_TEXT
+            } else {
+                COL_TEXT_SECONDARY
+            },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
+        if let Some(r) = bulk_del_r {
+            let lbl = format!("Delete ({sel_count})");
+            self.draw_danger_subtle_button(
+                hdc,
+                canvas,
+                r,
+                &lbl,
+                self.hovered == HitId::LibBulkDeleteBtn,
+                d,
+            );
+        }
+        if let Some(r) = clear_sel_r {
+            self.draw_secondary_button(
+                hdc,
+                canvas,
+                r,
+                "Clear",
+                self.hovered == HitId::LibClearSelBtn,
+                self.pressed == HitId::LibClearSelBtn,
+                d,
+            );
+        }
+        if let Some(r) = select_all_r {
+            self.draw_secondary_button(
+                hdc,
+                canvas,
+                r,
+                "Select all",
+                self.hovered == HitId::LibSelectAllBtn,
+                self.pressed == HitId::LibSelectAllBtn,
+                d,
+            );
+        }
         self.draw_secondary_button(
             hdc,
             canvas,
@@ -3231,6 +3530,15 @@ impl AppState {
             d,
         );
 
+        self.draw_secondary_button(
+            hdc,
+            canvas,
+            self.layout.open_out_btn,
+            "Open folder",
+            self.hovered == HitId::OpenOutBtn,
+            self.pressed == HitId::OpenOutBtn,
+            d,
+        );
         if self.library.is_empty() {
             draw_text(
                 hdc,
@@ -3260,7 +3568,7 @@ impl AppState {
         // Pre-queue visible row thumbnails
         let mut visible_entries: Vec<(usize, WallpaperEntry)> = Vec::new();
         for (idx, entry) in self.library.iter().enumerate() {
-            let (row, _, _, _) = self.row_rects(idx);
+            let (row, _, _, _, _) = self.row_rects(idx);
             if row.bottom < lib_viewport.top || row.top > lib_viewport.bottom {
                 continue;
             }
@@ -3272,34 +3580,74 @@ impl AppState {
         }
 
         for (idx, entry) in visible_entries {
-            let (row, action_r, folder_r, del_r) = self.row_rects(idx);
+            let (row, _check_r, action_r, folder_r, del_r) = self.row_rects(idx);
+            let checked = self.lib_selection.is_selected(idx);
             let selected = self.selected_lib_idx == Some(idx);
+            let hovered_check = self.hovered == HitId::LibRowCheck(idx);
             let hovered_row = matches!(
                 self.hovered,
                 HitId::LibRow(i)
+                    | HitId::LibRowCheck(i)
                     | HitId::LibRowAction(i)
                     | HitId::LibRowFolder(i)
                     | HitId::LibRowDelete(i) if i == idx
             );
 
-            let bg = if selected {
+            let bg = if checked {
+                COL_ACCENT_SOFT_ARGB
+            } else if selected {
                 COL_SURFACE_SELECTED_ARGB
             } else if hovered_row {
                 COL_SURFACE_HOVER_ARGB
             } else {
                 COL_SURFACE_ALT_ARGB
             };
-            let border = if selected {
+            let border = if checked || selected {
                 COL_BORDER_FOCUS_ARGB
             } else {
                 COL_BORDER_SUBTLE_ARGB
             };
             canvas.fill_stroke_round_rect(row, scale(8, d) as f32, bg, border, 1.0);
 
+            // Row multi-select checkbox
+            let cb_sz = scale(18, d);
+            let cb_x = row.left + scale(11, d);
+            let cb_y = row.top + ((row.bottom - row.top) - cb_sz) / 2;
+            let cb_rect = RECT {
+                left: cb_x,
+                top: cb_y,
+                right: cb_x + cb_sz,
+                bottom: cb_y + cb_sz,
+            };
+            let cb_bg = if checked {
+                if hovered_check {
+                    COL_ACCENT_HOVER_ARGB
+                } else {
+                    COL_ACCENT_ARGB
+                }
+            } else if hovered_check {
+                COL_SURFACE_HOVER_ARGB
+            } else {
+                COL_INPUT_BG_ARGB
+            };
+            let cb_border = if checked || hovered_check {
+                COL_BORDER_FOCUS_ARGB
+            } else {
+                COL_BORDER_ARGB
+            };
+            canvas.fill_stroke_round_rect(cb_rect, scale(4, d) as f32, cb_bg, cb_border, 1.2);
+            if checked {
+                canvas.draw_checkmark(
+                    cb_rect,
+                    0xFFFFFFFF,
+                    (scale(2, d) as f32).max(1.8),
+                );
+            }
+
             let t_rect = RECT {
-                left: row.left + scale(8, d),
+                left: row.left + scale(38, d),
                 top: row.top + scale(7, d),
-                right: row.left + scale(8, d) + thumb_w,
+                right: row.left + scale(38, d) + thumb_w,
                 bottom: row.top + scale(7, d) + thumb_h,
             };
             if let Some(ref path) = entry.preview_file {
@@ -3321,9 +3669,9 @@ impl AppState {
                 &entry.title,
                 RECT {
                     left: tx,
-                    top: row.top + scale(11, d),
+                    top: row.top + scale(15, d),
                     right: tr,
-                    bottom: row.top + scale(32, d),
+                    bottom: row.top + scale(36, d),
                 },
                 COL_TEXT_PRIMARY,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -3334,8 +3682,8 @@ impl AppState {
                 entry.wallpaper_type.to_ascii_uppercase(),
                 format_bytes(entry.size_bytes)
             );
-            if !entry.item_id.is_empty() {
-                meta_line.push_str(&format!("  •  ID {}", entry.item_id));
+            if let Some(tag) = entry.tags.first() {
+                meta_line.push_str(&format!("  ·  {}", tag));
             }
             if entry.is_from_cache {
                 meta_line.push_str("  •  SteamCMD cache");
@@ -3346,9 +3694,9 @@ impl AppState {
                 &meta_line,
                 RECT {
                     left: tx,
-                    top: row.top + scale(34, d),
+                    top: row.top + scale(38, d),
                     right: tr,
-                    bottom: row.top + scale(52, d),
+                    bottom: row.top + scale(59, d),
                 },
                 if entry.is_from_cache {
                     COL_WARNING
@@ -3357,26 +3705,12 @@ impl AppState {
                 },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-            draw_text(
-                hdc,
-                self.fonts.micro,
-                &entry.folder.to_string_lossy(),
-                RECT {
-                    left: tx,
-                    top: row.top + scale(51, d),
-                    right: tr,
-                    bottom: row.top + scale(67, d),
-                },
-                COL_TEXT_MUTED,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-
             let act_lbl = if !entry.wallpaper_type.eq_ignore_ascii_case("video") {
                 "Files"
             } else if entry.is_from_cache {
                 "Move"
             } else {
-                "Use"
+                "Apply"
             };
             self.draw_secondary_button(
                 hdc,
@@ -3409,29 +3743,6 @@ impl AppState {
         // Remove clip
         unsafe {
             windows_sys::Win32::Graphics::Gdi::SelectClipRgn(hdc, null_mut());
-        }
-
-        // Slim scrollbar thumb if needed
-        let max_s = self.max_scroll_y();
-        if max_s > 0 {
-            let track = scrollbar_track;
-            let track_h = track.bottom - track.top;
-            let total_h = track_h + max_s;
-            let thumb_h = ((track_h as f32 * track_h as f32 / total_h as f32) as i32)
-                .max(scale(26, d))
-                .min(track_h);
-            let thumb_y = track.top
-                + ((self.scroll_y as f32 / max_s as f32) * (track_h - thumb_h) as f32) as i32;
-            canvas.fill_round_rect(
-                RECT {
-                    left: track.left,
-                    top: thumb_y,
-                    right: track.right,
-                    bottom: thumb_y + thumb_h,
-                },
-                scale(3, d) as f32,
-                COL_BORDER_ARGB,
-            );
         }
     }
 
@@ -3569,186 +3880,357 @@ impl AppState {
     }
 }
 
+use crate::signin::{Login, Step};
+#[derive(PartialEq, Clone, Copy)]
+enum Form {
+    Account,
+    Password,
+    Guard,
+    Waiting,
+    Approve,
+}
+struct SettingsState {
+    main_hwnd: HWND,
+    dpi: u32,
+    fonts: FontSet,
+    bg_brush: HBRUSH,
+    input_brush: HBRUSH,
+    user_edit: HWND,
+    secret: HWND,
+    submit: HWND,
+    form: Form,
+    error: Option<&'static str>,
+    session: Option<Login>,
+    complete: bool,
+}
+impl SettingsState {
+    unsafe fn change(&mut self, h: HWND, f: Form, err: Option<&'static str>) {
+        self.form = f;
+        self.error = err;
+        let account = f == Form::Account;
+        let waiting = matches!(f, Form::Waiting | Form::Approve);
+        SetWindowTextW(self.secret, to_wide("").as_ptr());
+        SendMessageW(self.secret, 0xcd, 0, 0);
+        ShowWindow(self.user_edit, if account { SW_SHOW } else { SW_HIDE });
+        ShowWindow(
+            self.secret,
+            if account || waiting { SW_HIDE } else { SW_SHOW },
+        );
+        EnableWindow(self.submit, (!waiting) as i32);
+        SetWindowTextW(self.submit, to_wide(self.label()).as_ptr());
+        SetFocus(if account {
+            self.user_edit
+        } else if waiting {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(h, IDS_CANCEL as i32)
+        } else {
+            self.secret
+        });
+        InvalidateRect(h, null(), 1);
+        InvalidateRect(self.submit, null(), 1);
+    }
+    fn label(&self) -> &'static str {
+        match self.form {
+            Form::Account => "Continue",
+            Form::Password => "Sign in",
+            Form::Guard => "Verify",
+            _ => "Waiting…",
+        }
+    }
+    unsafe fn fail(&mut self, h: HWND, msg: &'static str) {
+        self.session = None;
+        windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(h, 3);
+        self.change(h, Form::Account, Some(msg));
+    }
+    unsafe fn advance(&mut self, h: HWND) {
+        match self.form {
+            Form::Account => {
+                let name = get_window_text(self.user_edit);
+                if !crate::signin::valid_user(name.trim()) {
+                    self.change(
+                        h,
+                        Form::Account,
+                        Some("Enter your Steam account name, not a profile URL."),
+                    );
+                    return;
+                }
+                let main = &*(GetWindowLongPtrW(self.main_hwnd, GWLP_USERDATA) as *const AppState);
+                let Some(exe) = main.steamcmd_path.as_ref() else {
+                    return;
+                };
+                match Login::start(exe, name.trim()) {
+                    Ok(s) => {
+                        self.session = Some(s);
+                        self.change(h, Form::Waiting, None);
+                        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(h, 3, 150, None);
+                    }
+                    Err(_) => self.fail(h, "Couldn't start Steam. Check the Steam installation."),
+                }
+            }
+            Form::Password | Form::Guard => {
+                let mut buf = [0u16; 257];
+                let n = GetWindowTextW(self.secret, buf.as_mut_ptr(), 257) as usize;
+                if n == 0 {
+                    return;
+                }
+                let mut value = String::from_utf16(&buf[..n]).unwrap_or_default();
+                for x in &mut buf {
+                    std::ptr::write_volatile(x, 0)
+                }
+                let ok = self
+                    .session
+                    .as_mut()
+                    .is_some_and(|s| s.submit(&value).is_ok());
+                for x in value.as_bytes_mut() {
+                    std::ptr::write_volatile(x, 0)
+                }
+                if ok {
+                    self.change(h, Form::Waiting, None)
+                } else {
+                    self.fail(h, "Steam couldn't read that input. Please try again.")
+                }
+            }
+            _ => {}
+        }
+    }
+    unsafe fn paint(&self, h: HWND) {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let dc = BeginPaint(h, &mut ps);
+        let d = self.dpi;
+        let rect = |x, y, r, b| RECT {
+            left: scale(x, d),
+            top: scale(y, d),
+            right: scale(r, d),
+            bottom: scale(b, d),
+        };
+        FillRect(dc, &ps.rcPaint, self.bg_brush);
+        let (title,field,help)=match self.form{
+ Form::Account=>("Sign in to Steam","Account name","Use your Steam login name to download wallpapers. Browsing is available without an account."),
+ Form::Password=>("Sign in to Steam","Password","Luma sends your password to SteamCMD on this PC. Steam may remember your session."),
+ Form::Guard=>("Steam Guard","Verification code","Enter the code from Steam Guard or your email."),
+ Form::Waiting=>("Connecting to Steam","Waiting for Steam…","Keep this window open while Steam checks your account."),
+ Form::Approve=>("Steam Guard","Check your phone","Approve the sign-in request in the Steam mobile app. This window closes when Steam confirms.")
+ };
+        let flags = DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_NOPREFIX;
+        draw_text(
+            dc,
+            self.fonts.title,
+            title,
+            rect(28, 22, 418, 55),
+            COL_TEXT_PRIMARY,
+            flags,
+        );
+        draw_text(
+            dc,
+            self.fonts.body,
+            help,
+            rect(28, 63, 414, 116),
+            COL_TEXT_SECONDARY,
+            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        draw_text(
+            dc,
+            self.fonts.small_semi,
+            field,
+            rect(28, 118, 414, 143),
+            COL_TEXT_PRIMARY,
+            flags,
+        );
+        if !matches!(self.form, Form::Waiting | Form::Approve) {
+            if let Some(c) = GpCanvas::from_hdc(dc) {
+                c.fill_stroke_round_rect(
+                    rect(28, 149, 414, 193),
+                    7.0,
+                    COL_INPUT_BG_ARGB,
+                    COL_BORDER_FOCUS_ARGB,
+                    1.0,
+                );
+            }
+        }
+        if let Some(e) = self.error {
+            draw_text(
+                dc,
+                self.fonts.small,
+                e,
+                rect(28, 201, 416, 243),
+                COL_DANGER,
+                DT_WORDBREAK | DT_LEFT,
+            );
+        }
+        EndPaint(h, &ps);
+    }
+}
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BS_OWNERDRAW, ES_PASSWORD, WM_DRAWITEM, WM_TIMER,
+    };
     if msg == WM_CREATE {
         enable_dark_titlebar(hwnd);
         let cs = &*(lparam as *const CREATESTRUCTW);
-        let main_state = &*(cs.lpCreateParams as *const AppState);
-        let dpi = main_state.dpi;
+        let main = &*(cs.lpCreateParams as *const AppState);
+        let dpi = main.dpi;
         let fonts = FontSet::new(dpi);
-        let bg_brush = CreateSolidBrush(COL_BG);
-        let input_brush = CreateSolidBrush(COL_INPUT_BG);
-        let hinst = GetModuleHandleW(null());
-        let edit_cls = to_wide("EDIT");
-        let btn_cls = to_wide("BUTTON");
-        let static_cls = to_wide("STATIC");
-
-        let mk_label = |text: &str, x: i32, y: i32, w: i32| {
-            let h = CreateWindowExW(
+        let ctrl = |cls: &str, text: &str, style: u32, id: usize, x, y, w, h| {
+            let a = CreateWindowExW(
                 0,
-                static_cls.as_ptr(),
+                to_wide(cls).as_ptr(),
                 to_wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | 0x0080, /* SS_NOPREFIX */
-                scale(x, dpi),
-                scale(y, dpi),
-                scale(w, dpi),
-                scale(18, dpi),
-                hwnd,
-                null_mut(),
-                hinst,
-                null_mut(),
-            );
-            SendMessageW(h, 0x0030, fonts.small_semi as WPARAM, 1);
-            h
-        };
-        let mk_plain_label = |text: &str, x: i32, y: i32, w: i32| {
-            let h = CreateWindowExW(
-                0,
-                static_cls.as_ptr(),
-                to_wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | 0x0080, /* SS_NOPREFIX */
-                scale(x, dpi),
-                scale(y, dpi),
-                scale(w, dpi),
-                scale(20, dpi),
-                hwnd,
-                null_mut(),
-                hinst,
-                null_mut(),
-            );
-            SendMessageW(h, 0x0030, fonts.small as WPARAM, 1);
-            h
-        };
-        let mk_btn = |text: &str, id: usize, x: i32, y: i32, w: i32, h: i32| {
-            let ctrl = CreateWindowExW(
-                0,
-                btn_cls.as_ptr(),
-                to_wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                WS_CHILD | WS_TABSTOP | style,
                 scale(x, dpi),
                 scale(y, dpi),
                 scale(w, dpi),
                 scale(h, dpi),
                 hwnd,
                 id as _,
-                hinst,
+                GetModuleHandleW(null()),
                 null_mut(),
             );
-            SendMessageW(ctrl, 0x0030, fonts.small as WPARAM, 1);
-            try_set_window_theme(ctrl, "DarkMode_Explorer");
-            ctrl
+            SendMessageW(a, 0x30, fonts.body as usize, 1);
+            a
         };
-
-        mk_label("Steam account name", 20, 16, 410);
-        mk_plain_label(
-            "Only enter your password and Steam Guard in Valve's window.",
-            20,
-            88,
-            454,
+        let user_edit = ctrl(
+            "EDIT",
+            main.cached_account.as_deref().unwrap_or(""),
+            WS_VISIBLE | ES_AUTOHSCROLL as u32,
+            IDS_USER_EDIT,
+            40,
+            161,
+            362,
+            23,
         );
-        mk_plain_label(
-            "Steam will close that window after a successful sign-in.",
-            20,
-            110,
-            454,
+        let secret = ctrl(
+            "EDIT",
+            "",
+            (ES_AUTOHSCROLL | ES_PASSWORD) as u32,
+            213,
+            40,
+            161,
+            362,
+            23,
         );
-        let user_str = main_state.cached_account.clone().unwrap_or_default();
-        let user_edit = CreateWindowExW(
-            0,
-            edit_cls.as_ptr(),
-            to_wide(&user_str).as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32 | 0x00800000,
-            scale(20, dpi),
-            scale(44, dpi),
-            scale(440, dpi),
-            scale(28, dpi),
-            hwnd,
-            IDS_USER_EDIT as _,
-            hinst,
-            null_mut(),
+        SendMessageW(user_edit, 0xc5, 64, 0);
+        SendMessageW(secret, 0xc5, 256, 0);
+        let submit = ctrl(
+            "BUTTON",
+            "Continue",
+            WS_VISIBLE | BS_OWNERDRAW as u32,
+            IDS_SIGN_IN,
+            244,
+            246,
+            170,
+            40,
         );
-        SendMessageW(user_edit, 0x0030, fonts.small as WPARAM, 1);
-        SetFocus(user_edit);
-        mk_btn("Cancel", IDS_CANCEL, 180, 150, 82, 30);
-        mk_btn("Continue to Steam", IDS_SIGN_IN, 270, 150, 190, 30);
-
+        ctrl(
+            "BUTTON",
+            "Cancel",
+            WS_VISIBLE | BS_OWNERDRAW as u32,
+            IDS_CANCEL,
+            28,
+            246,
+            104,
+            40,
+        );
         let st = Box::new(SettingsState {
-            main_hwnd: main_state.hwnd,
+            main_hwnd: main.hwnd,
             dpi,
-            _fonts: fonts,
-            bg_brush,
-            input_brush,
+            fonts,
+            bg_brush: CreateSolidBrush(COL_BG),
+            input_brush: CreateSolidBrush(COL_INPUT_BG),
             user_edit,
+            secret,
+            submit,
+            form: Form::Account,
+            error: None,
+            session: None,
+            complete: false,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
+        SetFocus(user_edit);
         return 0;
     }
-
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let st = &mut *ptr;
-
     match msg {
-        WM_ERASEBKGND => {
-            let hdc = wparam as HDC;
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            GetClientRect(hwnd, &mut rc);
-            FillRect(hdc, &rc, st.bg_brush);
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            st.paint(hwnd);
+            0
+        }
+        WM_DRAWITEM => {
+            let item = &*(lparam as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
+            let main = item.CtlID as usize == IDS_SIGN_IN;
+            FillRect(item.hDC, &item.rcItem, st.bg_brush);
+            let waiting = matches!(st.form, Form::Waiting | Form::Approve);
+            if let Some(c) = GpCanvas::from_hdc(item.hDC) {
+                c.fill_round_rect(
+                    item.rcItem,
+                    7.,
+                    if item.itemState & 1 != 0 {
+                        COL_ACCENT_PRESSED_ARGB
+                    } else if main && !waiting {
+                        COL_ACCENT_ARGB
+                    } else {
+                        COL_SURFACE_ALT_ARGB
+                    },
+                );
+                if item.itemState & 16 != 0 {
+                    c.stroke_round_rect(item.rcItem, 7., COL_BORDER_FOCUS_ARGB, 2.);
+                }
+            }
+            draw_text(
+                item.hDC,
+                st.fonts.body_semi,
+                if main { st.label() } else { "Cancel" },
+                item.rcItem,
+                if main && waiting {
+                    COL_TEXT_MUTED
+                } else {
+                    COL_TEXT_WHITE
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
             1
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            let hdc = wparam as HDC;
-            SetTextColor(hdc, COL_TEXT_PRIMARY);
-            SetBkColor(hdc, COL_BG);
-            st.bg_brush as LRESULT
-        }
         WM_CTLCOLOREDIT => {
-            let hdc = wparam as HDC;
-            SetTextColor(hdc, COL_TEXT_PRIMARY);
-            SetBkColor(hdc, COL_INPUT_BG);
-            st.input_brush as LRESULT
+            SetTextColor(wparam as _, COL_TEXT_PRIMARY);
+            SetBkColor(wparam as _, COL_INPUT_BG);
+            st.input_brush as _
         }
-        WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            match id {
-                IDS_SIGN_IN => {
+        WM_TIMER if wparam == 3 => {
+            match st.session.as_mut().and_then(Login::poll) {
+                Some(Step::Password) => st.change(hwnd, Form::Password, None),
+                Some(Step::Guard) => st.change(hwnd, Form::Guard, None),
+                Some(Step::Approve) if st.form == Form::Waiting => {
+                    st.change(hwnd, Form::Approve, None)
+                }
+                Some(Step::Failed(e)) => st.fail(hwnd, e),
+                Some(Step::Done) => {
                     let main =
                         &mut *(GetWindowLongPtrW(st.main_hwnd, GWLP_USERDATA) as *mut AppState);
-                    let name = get_window_text(st.user_edit);
-                    if let Some(exe) = &main.steamcmd_path {
-                        match launch_interactive_login(exe, &name) {
-                            Ok(child) => {
-                                main.login = Some(child);
-                                main.set_status("Finish signing in with Steam.", StatusTone::Info);
-                                windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(
-                                    main.hwnd, 3, 1000, None,
-                                );
-                                DestroyWindow(hwnd);
-                            }
-                            Err(e) => {
-                                MessageBoxW(
-                                    hwnd,
-                                    to_wide(&e).as_ptr(),
-                                    to_wide("Steam").as_ptr(),
-                                    MB_ICONWARNING,
-                                );
-                            }
-                        }
-                    }
+                    let user = st.session.as_ref().unwrap().user.clone();
+                    main.cached_account = Some(user);
+                    main.recompute_layout();
+                    main.set_status("Signed in to Steam.", StatusTone::Success);
+                    st.complete = true;
+                    let parent = st.main_hwnd;
+                    DestroyWindow(hwnd);
+                    PostMessageW(parent, WM_SIGNED_IN, 0, 0);
                 }
-                IDS_CANCEL => {
+                _ => {}
+            }
+            0
+        }
+        WM_COMMAND if wparam >> 16 == 0 => {
+            match wparam & 0xffff {
+                IDS_SIGN_IN => st.advance(hwnd),
+                IDS_CANCEL | 2 => {
                     DestroyWindow(hwnd);
                 }
                 _ => {}
@@ -3760,20 +4242,19 @@ unsafe extern "system" fn settings_wnd_proc(
             0
         }
         WM_DESTROY => {
-            let main_ptr = GetWindowLongPtrW(st.main_hwnd, GWLP_USERDATA) as *mut AppState;
-            if !main_ptr.is_null() {
-                if (*main_ptr).login.is_none() {
-                    (*main_ptr).pending = None;
+            let main = GetWindowLongPtrW(st.main_hwnd, GWLP_USERDATA) as *mut AppState;
+            if !main.is_null() {
+                if !st.complete {
+                    (*main).pending = None;
                 }
-                (*main_ptr).settings_hwnd = null_mut();
-                EnableWindow((*main_ptr).hwnd, 1);
-                SetFocus((*main_ptr).hwnd);
+                (*main).settings_hwnd = null_mut();
+                EnableWindow(st.main_hwnd, 1);
+                SetFocus(st.main_hwnd);
             }
-            let _ = st.dpi;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DeleteObject(st.bg_brush as _);
             DeleteObject(st.input_brush as _);
             drop(Box::from_raw(ptr));
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -3849,4 +4330,49 @@ fn write_clipboard_text(hwnd: HWND, text: &str) {
         }
         CloseClipboard();
     }
+}
+
+// Standard cue banners can disappear on dark, unthemed Windows edit controls.
+unsafe extern "system" fn cue(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::{
+        Graphics::Gdi::{GetDC, ReleaseDC},
+        UI::Shell::DefSubclassProc,
+    };
+    let result = DefSubclassProc(hwnd, msg, w, l);
+    if matches!(msg, WM_PAINT | 0x318) && GetWindowTextLengthW(hwnd) == 0 {
+        let dc = if msg == WM_PAINT {
+            GetDC(hwnd)
+        } else {
+            w as HDC
+        };
+        if !dc.is_null() {
+            let mut rect: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rect);
+            rect.left += scale(3, GetDpiForWindow(hwnd));
+            let font = SendMessageW(hwnd, 0x31, 0, 0) as _;
+            draw_text(
+                dc,
+                font,
+                if id == 1 {
+                    "Workshop link or item ID"
+                } else {
+                    "Search wallpapers or paste a Steam link"
+                },
+                rect,
+                COL_TEXT_MUTED,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            if msg == WM_PAINT {
+                ReleaseDC(hwnd, dc);
+            }
+        }
+    }
+    result
 }

@@ -127,6 +127,113 @@ fn parse_cached_account_from_vdf(raw: &str) -> Option<String> {
     None
 }
 
+// Only edit Valve's two saved-login sections. Preserve the rest of the local
+// SteamCMD store byte for byte, including line endings and unrelated settings.
+fn signed_out_config(raw: &str) -> std::io::Result<String> {
+    let mut result = String::with_capacity(raw.len());
+    let mut lines = raw.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let key = line.trim();
+        if !key.eq_ignore_ascii_case("\"Accounts\"")
+            && !key.eq_ignore_ascii_case("\"ConnectCache\"")
+        {
+            result.push_str(line);
+            continue;
+        }
+        if lines.next().map(str::trim) != Some("{") {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let mut depth = 1;
+        for part in lines.by_ref() {
+            match part.trim() {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        if depth != 0 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(result)
+}
+
+pub fn sign_out() -> std::io::Result<()> {
+    forget_login(&default_install_dir())
+}
+
+fn forget_login(root: &Path) -> std::io::Result<()> {
+    use std::{
+        fs,
+        io::{ErrorKind, Write},
+        os::windows::fs::MetadataExt,
+    };
+    let dir = root.join("config");
+    let path = dir.join("config.vdf");
+    for part in [root, dir.as_path(), path.as_path()] {
+        match fs::symlink_metadata(part) {
+            Ok(meta) if meta.file_attributes() & 0x400 != 0 => {
+                return Err(ErrorKind::PermissionDenied.into())
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    let raw = fs::read_to_string(&path)?;
+    let cleaned = signed_out_config(&raw)?;
+    if raw == cleaned {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    // A failed write must leave the old session and settings intact.
+    let temp = dir.join(format!(".luma-signout-{}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let saved = file
+        .write_all(cleaned.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    let result = saved.and_then(|_| fs::rename(&temp, &path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod logout_tests {
+    use super::*;
+    #[test]
+    fn clears_all_accounts_and_saved_sessions_only() {
+        let input="\"Steam\"\r\n{\r\n\"ConnectCache\"\r\n{\r\n\"sample\" \"placeholder\"\r\n}\r\n\"Accounts\"\r\n{\r\n\"sample\"\r\n{\r\n}\r\n\"other\"\r\n{\r\n}\r\n}\r\n\"Language\" \"english\"\r\n}\r\n";
+        assert_eq!(
+            parse_cached_account_from_vdf(input).as_deref(),
+            Some("sample")
+        );
+        let output = signed_out_config(input).unwrap();
+        assert_eq!(
+            output,
+            "\"Steam\"\r\n{\r\n\"Language\" \"english\"\r\n}\r\n"
+        );
+        assert!(parse_cached_account_from_vdf(&output).is_none());
+    }
+    #[test]
+    fn refuses_unfinished_sections() {
+        assert!(signed_out_config("\"Accounts\"\n{\n\"sample\"\n{\n}\n").is_err());
+        assert!(signed_out_config("\"ConnectCache\"\n\"unexpected\"").is_err());
+    }
+    #[test]
+    fn preserves_unrelated_values() {
+        let s = "\"Label\" \"Accounts\"\n\"Other\"\n{\n}\n";
+        assert_eq!(signed_out_config(s).unwrap(), s);
+    }
+}
+
 fn file_len_or_zero(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
@@ -219,26 +326,6 @@ where
     Ok(exe)
 }
 
-/// Opens SteamCMD visibly once so the user can sign in with their own Steam account
-/// (and Steam Guard) to cache their session token without our app ever seeing their password.
-pub fn launch_interactive_login(exe: &Path, username: &str) -> Result<std::process::Child, String> {
-    let user = username.trim();
-    if user.is_empty()
-        || user.len() > 64
-        || !user
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
-        || user.starts_with('-')
-    {
-        return Err("Enter your Steam account name, not your password.".into());
-    }
-    Command::new(exe)
-        .current_dir(steamcmd_root(exe))
-        .args(["+login", user, "+quit"])
-        .creation_flags(0x10)
-        .spawn()
-        .map_err(|e| e.to_string())
-}
 pub fn target_folder_name(naming: FolderNaming, title: &str, item_id: &str) -> String {
     match naming {
         FolderNaming::TitleOnly => sanitize_exact_title(title, item_id),
@@ -752,7 +839,7 @@ fn classify_error(
     {
         if login_user == "anonymous" {
             return DownloadError::NeedsAuth(format!(
-                "Steam requires your Steam account to download this wallpaper (anonymous downloads are blocked). Click 'Sign in' to log in safely in Steam's window."
+                "Steam requires your Steam account to download this wallpaper (anonymous downloads are blocked). Sign in to Steam in Luma to continue."
             ));
         }
         return DownloadError::NeedsAuth(format!(
