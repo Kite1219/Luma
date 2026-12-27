@@ -5,9 +5,11 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, UpdateWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, SetBkColor, SetTextColor,
     DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
@@ -25,9 +27,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowPlacement, IsIconic, IsZoomed, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW,
     MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW, CW_USEDEFAULT,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW,
     EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW,
     IDC_HAND, MB_ICONWARNING, MB_YESNO, MSG, SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
     WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
@@ -40,7 +44,7 @@ use crate::browse_ui::{
     BrowseAction, BrowseDoneMsg, BrowseHit, BrowseState, BrowseThumbMsg, WM_APP_BROWSE_DONE,
     WM_APP_BROWSE_THUMB,
 };
-use crate::config::AppConfig;
+use crate::config::{centered_window_rect, clamp_window_rect, AppConfig, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
 use crate::image_util::{
     decode_bytes_to_thumbnail, decode_file_to_thumbnail, OwnedBitmap, ThumbnailCache,
 };
@@ -323,7 +327,9 @@ pub fn run(hinstance: HINSTANCE) -> i32 {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let prior = FindWindowW(class_name.as_ptr(), null());
             if !prior.is_null() {
-                ShowWindow(prior, SW_RESTORE);
+                if IsIconic(prior) != 0 {
+                    ShowWindow(prior, SW_RESTORE);
+                }
                 SetForegroundWindow(prior);
             }
             return 0;
@@ -367,17 +373,40 @@ pub fn run(hinstance: HINSTANCE) -> i32 {
     }
 
     let config = AppConfig::load();
+    let (init_x, init_y, init_w, init_h, start_maximized) = unsafe {
+        if config.has_saved_bounds() {
+            let sx = config.window_x.unwrap();
+            let sy = config.window_y.unwrap();
+            let saved_rect = RECT {
+                left: sx,
+                top: sy,
+                right: sx.saturating_add(config.window_width),
+                bottom: sy.saturating_add(config.window_height),
+            };
+            let work = monitor_work_area_for_rect(saved_rect);
+            let (cx, cy, cw, ch) =
+                clamp_window_rect(sx, sy, config.window_width, config.window_height, work);
+            (cx, cy, cw, ch, config.window_maximized.unwrap_or(false))
+        } else {
+            // First launch (or legacy config without saved position): open true maximized
+            // with a clean centered normal rect if the user later restores it.
+            let work = primary_monitor_work_area();
+            let (cx, cy, cw, ch) =
+                centered_window_rect(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, work);
+            (cx, cy, cw, ch, true)
+        }
+    };
     let title = to_wide("Luma  •  Workshop");
     let hwnd = unsafe {
         CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            config.window_width,
-            config.window_height,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
             null_mut(),
             null_mut(),
             hinstance,
@@ -386,6 +415,17 @@ pub fn run(hinstance: HINSTANCE) -> i32 {
     };
     if hwnd.is_null() {
         return 1;
+    }
+    unsafe {
+        ShowWindow(
+            hwnd,
+            if start_maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOWNORMAL
+            },
+        );
+        UpdateWindow(hwnd);
     }
 
     unsafe {
@@ -403,6 +443,65 @@ pub fn run(hinstance: HINSTANCE) -> i32 {
         }
         msg.wParam as i32
     }
+}
+
+unsafe fn monitor_work_area_for_rect(r: RECT) -> (i32, i32, i32, i32) {
+    let hmon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+        (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+    } else {
+        (0, 0, 1920, 1040)
+    }
+}
+
+unsafe fn primary_monitor_work_area() -> (i32, i32, i32, i32) {
+    let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+        (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+    } else {
+        (0, 0, 1920, 1040)
+    }
+}
+
+unsafe fn capture_window_bounds(hwnd: HWND) -> Option<(i32, i32, i32, i32, bool)> {
+    let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    let has_wp = GetWindowPlacement(hwnd, &mut wp) != 0;
+    let zoomed = IsZoomed(hwnd) != 0;
+    let iconic = IsIconic(hwnd) != 0;
+    let maximized = zoomed || (iconic && has_wp && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
+
+    if !zoomed && !iconic {
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut wr) != 0 {
+            return Some((wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, false));
+        }
+    }
+    if has_wp {
+        let nr = wp.rcNormalPosition;
+        // rcNormalPosition is in workspace coordinates; convert to screen coordinates.
+        let mut off_x = 0;
+        let mut off_y = 0;
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            off_x = mi.rcWork.left - mi.rcMonitor.left;
+            off_y = mi.rcWork.top - mi.rcMonitor.top;
+        }
+        return Some((
+            nr.left + off_x,
+            nr.top + off_y,
+            nr.right - nr.left,
+            nr.bottom - nr.top,
+            maximized,
+        ));
+    }
+    None
 }
 
 unsafe fn enable_dark_titlebar(hwnd: HWND) {
@@ -1122,11 +1221,13 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_CLOSE => {
-            // Persist window size
-            let mut wr: RECT = std::mem::zeroed();
-            if GetWindowRect(hwnd, &mut wr) != 0 {
-                state.config.window_width = (wr.right - wr.left).clamp(700, 3840);
-                state.config.window_height = (wr.bottom - wr.top).clamp(540, 2160);
+            // Persist normal window size, position, and maximized state
+            if let Some((x, y, w, h, maximized)) = capture_window_bounds(hwnd) {
+                state.config.window_x = Some(x);
+                state.config.window_y = Some(y);
+                state.config.window_width = w.clamp(720, 3840);
+                state.config.window_height = h.clamp(560, 2160);
+                state.config.window_maximized = Some(maximized);
                 state.config.save();
             }
             // Cancel any running background download cleanly

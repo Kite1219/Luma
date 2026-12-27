@@ -1,6 +1,6 @@
 [package]
 name = "LumaWorkshop"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2021"
 description = "Ultra-lightweight native Win32 Wallpaper Engine Workshop downloader in pure Rust"
 

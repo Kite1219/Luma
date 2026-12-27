@@ -2,6 +2,7 @@
 mod clip;
 mod desktop;
 mod import;
+mod startup;
 use clip::*;
 use std::{
     cell::RefCell,
@@ -41,7 +42,9 @@ struct CopyData {
 unsafe fn workshop() {
     let existing = FindWindowW(w!("LumaWorkshopMain"), null());
     if !existing.is_null() {
-        ShowWindow(existing, SW_RESTORE);
+        if IsIconic(existing) != 0 {
+            ShowWindow(existing, SW_RESTORE);
+        }
         SetForegroundWindow(existing);
         return;
     }
@@ -221,6 +224,8 @@ unsafe fn menu(h: HWND) {
         w!("Save power on battery"),
     );
     AppendMenuW(popup, check(auto), 5, w!("Pause when desktop is covered"));
+    let start_with_windows = env::current_exe().is_ok_and(|exe| startup::is_enabled(&exe));
+    AppendMenuW(popup, check(start_with_windows), 15, w!("Start with Windows"));
     AppendMenuW(popup, MF_SEPARATOR, 0, null());
     AppendMenuW(popup, 0, 6, w!("Exit Luma"));
     let mut pt = POINT::default();
@@ -432,6 +437,14 @@ unsafe extern "system" fn controller(h: HWND, m: u32, a: usize, b: isize) -> isi
                 tick(h);
             }
             8 => state(|p| p.slow = !p.slow),
+            15 => {
+                if let Ok(exe) = env::current_exe() {
+                    let next = !startup::is_enabled(&exe);
+                    if !startup::set_enabled(&exe, next) {
+                        error("Could not update the Windows startup setting.");
+                    }
+                }
+            }
             6 => {
                 DestroyWindow(h);
             }
