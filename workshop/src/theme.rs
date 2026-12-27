@@ -169,6 +169,8 @@ pub struct GpCanvas {
     gfx: *mut GpGraphics,
 }
 
+pub enum SidebarIcon { Explore, Books, Exit, Steam }
+
 impl GpCanvas {
     pub fn from_hdc(hdc: HDC) -> Option<Self> {
         let mut gfx: *mut GpGraphics = null_mut();
@@ -289,6 +291,44 @@ impl GpCanvas {
                 );
                 GdipDeleteBrush(brush as *mut GpBrush);
             }
+        }
+    }
+
+    pub fn sidebar_icon(&self, rect: RECT, icon: SidebarIcon, color:u32, dpi:u32) {
+        let k=dpi as f32/96.;
+        let x=rect.left as f32+22.*k;
+        let y=(rect.top+rect.bottom) as f32/2.;
+        let at=|dx:f32,dy:f32|(x+dx*k,y+dy*k);
+        unsafe {
+            let mut pen=null_mut();
+            if GdipCreatePen1(color,1.65*k,UnitPixel,&mut pen)!=0{return;}
+            let line=|a,b,c,d|{let (x1,y1)=at(a,b);let (x2,y2)=at(c,d);GdipDrawLine(self.gfx,pen,x1,y1,x2,y2);};
+            let ring=|a:f32,b:f32,r:f32|{
+                let (left,top)=at(a-r,b-r);
+                windows_sys::Win32::Graphics::GdiPlus::GdipDrawEllipse(self.gfx,pen,left,top,r*2.*k,r*2.*k);
+            };
+            match icon {
+                SidebarIcon::Explore=>{
+                    ring(0.,0.,8.5);
+                    line(-4.,4.,-1.4,-1.4);line(-1.4,-1.4,4.,-4.);
+                    line(4.,-4.,1.4,1.4);line(1.4,1.4,-4.,4.);
+                }
+                SidebarIcon::Books=>{
+                    for a in [-7.,-3.] {line(a,-7.,a,8.);}
+                    line(1.,-6.,5.,-7.);line(5.,-7.,9.,7.);line(9.,7.,5.,8.);line(5.,8.,1.,-6.);
+                }
+                SidebarIcon::Exit=>{
+                    line(0.,-7.,-7.,-7.);line(-7.,-7.,-7.,7.);line(-7.,7.,0.,7.);
+                    line(-2.,0.,9.,0.);line(5.,-4.,9.,0.);line(5.,4.,9.,0.);
+                }
+                SidebarIcon::Steam=>{
+                    self.fill_circle(x,y,12.*k,argb(255,30,88,134));
+                    ring(4.,-4.,4.);ring(-3.,4.,2.7);
+                    line(-11.,0.,-3.,4.);line(-4.,1.,0.,-5.);line(-1.,5.,6.,-1.);
+                    self.fill_circle(x+4.*k,y-4.*k,1.7*k,color);
+                }
+            }
+            GdipDeletePen(pen);
         }
     }
 

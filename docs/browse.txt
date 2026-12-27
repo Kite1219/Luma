@@ -1,1 +1,0 @@
-[('LumaWorkshop.exe', 6.01, 29.57), ('Luma.exe', 3.33, 18.78)]

@@ -535,6 +535,13 @@ where
         .spawn()
         .map_err(|e| DownloadError::Failed(format!("Failed to start SteamCMD: {e}")))?;
 
+    // The Workshop can exit while the reader threads are blocked. Scope only
+    // this download's process tree to its lifetime, never the wallpaper player.
+    let _job = download_job(&child).map_err(|e| {
+        let _ = child.kill();
+        let _ = child.wait();
+        DownloadError::Failed(format!("Cannot manage SteamCMD lifetime: {e}"))
+    })?;
     let captured_lines = Arc::new(Mutex::new(Vec::<String>::new()));
 
     let stdout_thread = child.stdout.take().map(|stdout| {
@@ -937,4 +944,38 @@ mod tests {
             Some("example_account".to_string())
         );
     }
+}
+
+fn download_job(child: &std::process::Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::*;
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() { return Err(std::io::Error::last_os_error()); }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(raw, JobObjectExtendedLimitInformation, (&info as *const _) as _, std::mem::size_of_val(&info) as _) == 0
+            || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_download_job_reaps_its_child() {
+    let mut child = Command::new("cmd.exe").args(["/d","/q","/k"])
+        .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::piped())
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let job=download_job(&child).unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    drop(job);
+    for _ in 0..100 {
+        if child.try_wait().unwrap().is_some() {return;}
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _=child.kill();
+    panic!("Download child outlived the job");
 }

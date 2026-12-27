@@ -3,8 +3,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, IntersectClipRect, SelectClipRgn, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC,
+    ClientToScreen, IntersectClipRect, SelectClipRgn, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, HDC, HFONT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, MoveWindow, PostMessageW, ShowWindow,
@@ -16,13 +16,13 @@ use crate::image_util::{decode_bytes_to_thumbnail, OwnedBitmap, ThumbnailCache};
 use crate::parser::{format_bytes, format_compact_count};
 use crate::steam_api::download_bytes;
 use crate::theme::{
-    argb, draw_placeholder_thumb, draw_text, measure_text_width, point_in_rect, scale, to_wide,
-    FontSet, GpCanvas, COL_ACCENT_ARGB, COL_ACCENT_HOVER_ARGB, COL_ACCENT_PRESSED_ARGB,
+    argb, draw_placeholder_thumb, draw_text, measure_text_width, point_in_rect, rgb, scale,
+    to_wide, FontSet, GpCanvas, COL_ACCENT_ARGB, COL_ACCENT_HOVER_ARGB, COL_ACCENT_PRESSED_ARGB,
     COL_ACCENT_SOFT_ARGB, COL_ACCENT_TEXT, COL_BORDER_ARGB, COL_BORDER_FOCUS_ARGB,
     COL_BORDER_SUBTLE_ARGB, COL_DANGER_ARGB, COL_DANGER_HOVER_ARGB, COL_INPUT_BG_ARGB, COL_SUCCESS,
     COL_SUCCESS_ARGB, COL_SUCCESS_BG_ARGB, COL_SURFACE_ALT_ARGB, COL_SURFACE_HOVER_ARGB,
     COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_TEXT_WHITE, COL_THUMB_BG_ARGB,
-    COL_WARNING, COL_WARNING_BG_ARGB,
+    COL_WARNING, COL_WARNING_ARGB, COL_WARNING_BG_ARGB,
 };
 use crate::workshop_browse::{
     fetch_workshop_browse, BrowseCategory, BrowseDays, BrowseItem, BrowsePage, BrowseQuery,
@@ -64,11 +64,20 @@ pub enum BrowseHit {
     CategoryBtn,
     RatingBtn,
     Rank,
+    JumpPage,
     PrevPageBtn,
     NextPageBtn,
     CancelDownloadBtn,
     CardDownload(usize),
+    CardSteam(usize),
     CardDetails(usize),
+}
+
+struct CardRects {
+    card: RECT,
+    thumb: RECT,
+    dl_btn: RECT,
+    steam_btn: RECT,
 }
 
 pub enum BrowseAction {
@@ -76,10 +85,17 @@ pub enum BrowseAction {
     Redraw,
     StartDownload(BrowseItem),
     OpenDetails(BrowseItem),
+    Preview(BrowseItem),
     CancelDownload,
 }
 
+pub fn rail_width(w:i32,h:i32,dpi:u32)->i32 {
+    if w < scale(920,dpi) || h < scale(510,dpi) {return 0;}
+    scale(if w >= scale(1230,dpi) {196} else {164},dpi)
+}
+
 pub struct BrowseLayout {
+    pub rail: i32,
     pub filter_card: RECT,
     pub search_box: RECT,
     pub search_btn: RECT,
@@ -101,6 +117,8 @@ pub struct BrowseLayout {
     pub cancel_btn: RECT,
     pub prev_btn: RECT,
     pub page_label: RECT,
+    pub page_field: RECT,
+    pub go_btn: RECT,
     pub next_btn: RECT,
     pub cols: i32,
     pub card_w: i32,
@@ -141,6 +159,7 @@ pub struct BrowseState {
     rank: usize,
     original: Option<BrowsePage>,
     pub search_edit: HWND,
+    pub page_edit: HWND,
     pub query: BrowseQuery,
     pub page_data: Option<BrowsePage>,
     pub loading: bool,
@@ -159,9 +178,10 @@ pub struct BrowseState {
 }
 
 impl BrowseState {
-    pub fn new(search_edit: HWND) -> Self {
+    pub fn new(search_edit: HWND, page_edit: HWND) -> Self {
         Self {
             search_edit,
+            page_edit,
             rank: 0,
             original: None,
             query: BrowseQuery::default(),
@@ -184,8 +204,22 @@ impl BrowseState {
 
     pub fn set_visible(&self, visible: bool) {
         unsafe {
+            ShowWindow(self.page_edit, if visible { SW_SHOW } else { SW_HIDE });
             ShowWindow(self.search_edit, if visible { SW_SHOW } else { SW_HIDE });
         }
+    }
+
+    pub fn sync_page(&self) {
+        unsafe {
+            use windows_sys::Win32::UI::{Input::KeyboardAndMouse::EnableWindow,WindowsAndMessaging::SetWindowTextW};
+            SetWindowTextW(self.page_edit,to_wide(&self.query.page.to_string()).as_ptr());
+            EnableWindow(self.page_edit,(!self.loading && self.page_data.is_some()) as i32);
+        }
+    }
+
+    pub fn target_page(&self, text:&str)->Option<u32> {
+        let page=text.trim().parse::<u32>().ok()?;
+        (!self.loading && (1..=self.page_data.as_ref()?.total_pages).contains(&page)).then_some(page)
     }
 
     pub fn reset_thumbs(&mut self) {
@@ -209,6 +243,7 @@ impl BrowseState {
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
         self.loading = true;
+        self.sync_page();
         self.loaded_once = true;
         self.error = None;
         self.scroll_y = 0;
@@ -245,6 +280,7 @@ impl BrowseState {
                 self.original = None;
             }
         }
+        self.sync_page();
         true
     }
 
@@ -266,30 +302,30 @@ impl BrowseState {
         changed
     }
 
-    fn queue_thumb(&mut self, hwnd: HWND, item: &BrowseItem, tw: i32, th: i32) {
-        if item.preview_url.is_empty()
-            || self.failed_thumbs.contains(&item.item_id)
-            || self.thumb_cache.get(&item.item_id).is_some()
-            || self.inflight_thumbs.contains(&item.item_id)
-        {
-            return;
-        }
+    fn needs_thumb(&self, item: &BrowseItem) -> bool {
+        !item.preview_url.is_empty()
+            && !self.failed_thumbs.contains(&item.item_id)
+            && self.thumb_cache.get(&item.item_id).is_none()
+            && !self.inflight_thumbs.contains(&item.item_id)
+    }
+
+    fn queue_thumb_urls(
+        &mut self,
+        item_id: String,
+        thumb_url: String,
+        raw_url: String,
+        tw: i32,
+        th: i32,
+    ) {
         if self
             .pending_thumbs
             .iter()
-            .any(|(_, id, _, _, _, _)| id == &item.item_id)
+            .any(|(_, id, _, _, _, _)| id == &item_id)
         {
             return;
         }
-        self.pending_thumbs.push_back((
-            self.seq,
-            item.item_id.clone(),
-            item.thumbnail_url(),
-            item.preview_url.clone(),
-            tw,
-            th,
-        ));
-        self.pump_thumb_workers(hwnd);
+        self.pending_thumbs
+            .push_back((self.seq, item_id, thumb_url, raw_url, tw, th));
     }
 
     fn pump_thumb_workers(&mut self, hwnd: HWND) {
@@ -335,22 +371,23 @@ impl BrowseState {
         dpi: u32,
         visible: bool,
     ) {
-        let pad = scale(26, dpi);
+        let rail = rail_width(client_w,client_h,dpi);
+        let pad = scale(24, dpi);
         let card_pad = 0;
-        let inner_w = (client_w - pad * 2).max(200);
-        let mut l = BrowseLayout::default();
+        let inner_w = (client_w - rail - pad * 2).max(200);
+        let mut l = BrowseLayout { rail, ..Default::default() };
 
         // Filter card at top
         let input_h = scale(40, dpi);
-        let row1_y = header_h + scale(18, dpi);
+        let row1_y = (if rail > 0 { 0 } else { header_h }) + scale(18, dpi);
         let row2_y = row1_y + input_h + scale(10, dpi);
         let pill_h = scale(32, dpi);
         let filter_bottom = row2_y + pill_h + card_pad;
 
         l.filter_card = RECT {
-            left: pad,
-            top: header_h + scale(10, dpi),
-            right: pad + inner_w,
+            left: rail + pad,
+            top: row1_y,
+            right: rail + pad + inner_w,
             bottom: filter_bottom,
         };
 
@@ -383,7 +420,7 @@ impl BrowseState {
         };
 
         // Filter pills row
-        let wide = client_w >= scale(1060, dpi);
+        let wide = rail > 0 || client_w >= scale(1060, dpi);
         if wide {
             for button in [&mut l.rank_btn, &mut l.reset_btn] {
                 button.top = row2_y;
@@ -430,6 +467,14 @@ impl BrowseState {
             },
         );
         l.rating_btn = mk_pill(&mut fx, 98);
+        if rail > 0 {
+            fx = l.days_btn.right + gap;
+            let mut y = scale(210, dpi);
+            for button in [&mut l.type_btn, &mut l.res_btn, &mut l.cat_btn, &mut l.rating_btn] {
+                *button = RECT {left: scale(14,dpi), right:rail-scale(14,dpi), top:y, bottom:y+scale(35,dpi)};
+                y += scale(44,dpi);
+            }
+        }
         l.total_label = RECT {
             left: fx + scale(6, dpi),
             top: row2_y,
@@ -444,9 +489,9 @@ impl BrowseState {
         // Footer bar
         let footer_h = scale(52, dpi);
         l.footer_bar = RECT {
-            left: pad,
+            left: rail + pad,
             top: client_h - footer_h,
-            right: pad + inner_w,
+            right: rail + pad + inner_w,
             bottom: client_h,
         };
         let pg_h = scale(28, dpi);
@@ -457,16 +502,22 @@ impl BrowseState {
             right: l.footer_bar.right - scale(10, dpi),
             bottom: pg_y + pg_h,
         };
+        l.go_btn = RECT {
+            left: l.next_btn.left - scale(52,dpi), right: l.next_btn.left - gap,
+            top:pg_y, bottom:pg_y+pg_h,
+        };
         l.page_label = RECT {
-            left: l.next_btn.left - scale(108, dpi),
-            top: pg_y,
-            right: l.next_btn.left - scale(6, dpi),
-            bottom: pg_y + pg_h,
+            left: l.go_btn.left - scale(62,dpi), right: l.go_btn.left,
+            top:pg_y, bottom:pg_y+pg_h,
+        };
+        l.page_field = RECT {
+            left: l.page_label.left - scale(54,dpi), right:l.page_label.left,
+            top:pg_y, bottom:pg_y+pg_h,
         };
         l.prev_btn = RECT {
-            left: l.page_label.left - scale(6, dpi) - scale(76, dpi),
+            left: l.page_field.left - gap - scale(76, dpi),
             top: pg_y,
-            right: l.page_label.left - scale(6, dpi),
+            right: l.page_field.left - gap,
             bottom: pg_y + pg_h,
         };
         l.cancel_btn = RECT {
@@ -492,9 +543,9 @@ impl BrowseState {
         let grid_top = l.filter_card.bottom + scale(10, dpi);
         let grid_bottom = (l.footer_bar.top - scale(10, dpi)).max(grid_top + scale(100, dpi));
         l.grid_card = RECT {
-            left: pad,
+            left: rail + pad,
             top: grid_top,
-            right: pad + inner_w,
+            right: rail + pad + inner_w,
             bottom: grid_bottom,
         };
         l.grid_viewport = RECT {
@@ -511,11 +562,17 @@ impl BrowseState {
         };
 
         let vp_w = (l.grid_viewport.right - l.grid_viewport.left).max(200);
-        let grid_gap = scale(20, dpi);
-        let cols = ((vp_w + grid_gap) / scale(305, dpi)).clamp(2, 6);
+        let grid_gap = scale(16, dpi);
+        let cols = if client_w >= scale(1060,dpi) {
+            ((vp_w + grid_gap) / scale(325,dpi)).clamp(4, 6)
+        } else if rail > 0 {
+            3
+        } else {
+            ((vp_w + grid_gap) / scale(275,dpi)).clamp(2,3)
+        };
         let card_w = ((vp_w - grid_gap * (cols - 1) - scale(4, dpi)) / cols).max(scale(180, dpi));
         let thumb_h = (card_w * 9) / 16;
-        let info_h = scale(82, dpi);
+        let info_h = scale(145, dpi);
         l.cols = cols;
         l.gap = grid_gap;
         l.card_w = card_w;
@@ -541,10 +598,15 @@ impl BrowseState {
                     edit_h,
                     1,
                 );
+                let r=l.page_field;
+                let margin=scale(4,dpi);
+                MoveWindow(self.page_edit,r.left+margin,r.top+margin,r.right-r.left-2*margin,r.bottom-r.top-2*margin,1);
+                ShowWindow(self.page_edit, SW_SHOW);
                 ShowWindow(self.search_edit, SW_SHOW);
             }
         } else {
             unsafe {
+                ShowWindow(self.page_edit, SW_HIDE);
                 ShowWindow(self.search_edit, SW_HIDE);
             }
         }
@@ -582,7 +644,7 @@ impl BrowseState {
         }
     }
 
-    fn card_rects(&self, idx: usize, dpi: u32) -> (RECT, RECT, RECT, RECT) {
+    fn card_rects(&self, idx: usize, dpi: u32) -> CardRects {
         let l = &self.layout;
         let col = (idx as i32) % l.cols.max(1);
         let row = (idx as i32) / l.cols.max(1);
@@ -600,14 +662,28 @@ impl BrowseState {
             right: card.right - 1,
             bottom: card.top + l.thumb_h,
         };
-        let dl_btn = RECT {
-            left: card.right - scale(90, dpi),
-            right: card.right,
-            top: thumb.bottom + scale(10, dpi),
-            bottom: thumb.bottom + scale(43, dpi),
+        let btn_top = thumb.bottom + scale(113, dpi);
+        let btn_bottom = thumb.bottom + scale(143, dpi);
+        let steam_w = scale(76, dpi);
+        let btn_gap = scale(8, dpi);
+        let steam_btn = RECT {
+            left: (card.right - 1 - steam_w).max(card.left + 1),
+            right: (card.right - 1).max(card.left + 1),
+            top: btn_top,
+            bottom: btn_bottom,
         };
-        let details_btn = thumb;
-        (card, thumb, dl_btn, details_btn)
+        let dl_btn = RECT {
+            left: card.left + 1,
+            right: (steam_btn.left - btn_gap).max(card.left + 1),
+            top: btn_top,
+            bottom: btn_bottom,
+        };
+        CardRects {
+            card,
+            thumb,
+            dl_btn,
+            steam_btn,
+        }
     }
 
     pub fn hit_test(&self, x: i32, y: i32, dpi: u32, is_busy: bool) -> BrowseHit {
@@ -641,6 +717,7 @@ impl BrowseState {
         if point_in_rect(x, y, l.rating_btn) {
             return BrowseHit::RatingBtn;
         }
+        if point_in_rect(x,y,l.go_btn) {return BrowseHit::JumpPage;}
         if point_in_rect(x, y, l.prev_btn) {
             return BrowseHit::PrevPageBtn;
         }
@@ -650,17 +727,22 @@ impl BrowseState {
         if is_busy && point_in_rect(x, y, l.cancel_btn) {
             return BrowseHit::CancelDownloadBtn;
         }
-        if point_in_rect(x, y, l.grid_viewport) {
+        if !self.loading && point_in_rect(x, y, l.grid_viewport) {
             if let Some(ref page) = self.page_data {
                 for idx in 0..page.items.len() {
-                    let (card, _, dl_btn, details_btn) = self.card_rects(idx, dpi);
-                    if card.bottom < l.grid_viewport.top || card.top > l.grid_viewport.bottom {
+                    let r = self.card_rects(idx, dpi);
+                    if r.card.bottom < l.grid_viewport.top || r.card.top > l.grid_viewport.bottom {
                         continue;
                     }
-                    if point_in_rect(x, y, dl_btn) {
+                    if point_in_rect(x, y, r.dl_btn) {
                         return BrowseHit::CardDownload(idx);
                     }
-                    if point_in_rect(x, y, details_btn) || point_in_rect(x, y, card) {
+                    if point_in_rect(x, y, r.steam_btn) {
+                        return BrowseHit::CardSteam(idx);
+                    }
+                    if point_in_rect(x, y, r.thumb)
+                        || (point_in_rect(x, y, r.card) && y < r.dl_btn.top)
+                    {
                         return BrowseHit::CardDetails(idx);
                     }
                 }
@@ -677,7 +759,7 @@ impl BrowseState {
         search_text: &str,
     ) -> BrowseAction {
         match hit {
-            BrowseHit::None => BrowseAction::None,
+            BrowseHit::JumpPage | BrowseHit::None => BrowseAction::None,
             BrowseHit::SearchBtn => {
                 self.start_fetch(hwnd, app_id.to_string(), search_text.to_string(), true);
                 BrowseAction::Redraw
@@ -809,14 +891,14 @@ impl BrowseState {
                     BrowseAction::None
                 }
             }
-            BrowseHit::CardDetails(idx) => {
+            BrowseHit::CardDetails(idx) | BrowseHit::CardSteam(idx) => {
                 if let Some(item) = self
                     .page_data
                     .as_ref()
                     .and_then(|p| p.items.get(idx))
                     .cloned()
                 {
-                    BrowseAction::OpenDetails(item)
+                    if matches!(hit, BrowseHit::CardSteam(_)) { BrowseAction::OpenDetails(item) } else { BrowseAction::Preview(item) }
                 } else {
                     BrowseAction::None
                 }
@@ -847,6 +929,13 @@ impl BrowseState {
         let reset_btn = self.layout.reset_btn;
         let sort_btn = self.layout.sort_btn;
         let days_btn = self.layout.days_btn;
+        if self.layout.rail > 0 {
+            let rail=self.layout.rail;
+            draw_text(hdc, fonts.body_semi, "Filters", RECT {left:scale(22,dpi),right:rail,top:scale(171,dpi),bottom:scale(203,dpi)}, COL_TEXT_PRIMARY, DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+            for r in [self.layout.type_btn,self.layout.res_btn,self.layout.cat_btn,self.layout.rating_btn] {
+                canvas.fill_stroke_round_rect(r,scale(6,dpi) as f32,COL_INPUT_BG_ARGB,COL_BORDER_ARGB,1.);
+            }
+        }
         let type_btn = self.layout.type_btn;
         let res_btn = self.layout.res_btn;
         let cat_btn = self.layout.cat_btn;
@@ -1043,8 +1132,8 @@ impl BrowseState {
                 COL_WARNING,
                 DT_CENTER | DT_VCENTER | DT_WORDBREAK,
             );
-        } else if let Some(page) = self.page_data.clone() {
-            if page.items.is_empty() {
+        } else if let Some(item_count) = self.page_data.as_ref().map(|p| p.items.len()) {
+            if item_count == 0 {
                 draw_text(
                     hdc,
                     fonts.body,
@@ -1064,40 +1153,71 @@ impl BrowseState {
                     );
                 }
 
-                // Reprioritize unstarted work when the viewport changes. In-flight
-                // downloads stay deduplicated, including when reversing direction.
-                let (tw, th) = preview_size(page.items.len());
-                self.pending_thumbs.clear();
+                // Reprioritize unstarted work when the viewport changes without cloning the page.
+                let (tw, th) = preview_size(item_count);
                 let mut visible_indices = Vec::new();
-                for (idx, item) in page.items.iter().enumerate() {
-                    let (card, _, _, _) = self.card_rects(idx, dpi);
-                    if card.bottom < grid_viewport.top || card.top > grid_viewport.bottom {
-                        continue;
+                let mut to_queue = Vec::new();
+                if let Some(ref page) = self.page_data {
+                    for (idx, item) in page.items.iter().enumerate() {
+                        let r = self.card_rects(idx, dpi);
+                        if r.card.bottom < grid_viewport.top || r.card.top > grid_viewport.bottom {
+                            continue;
+                        }
+                        visible_indices.push(idx);
+                        if self.needs_thumb(item) {
+                            to_queue.push((
+                                item.item_id.clone(),
+                                item.thumbnail_url(),
+                                item.preview_url.clone(),
+                            ));
+                        }
                     }
-                    visible_indices.push(idx);
-                    self.queue_thumb(hwnd, item, tw, th);
-                }
 
-                if let (Some(&first), Some(&last)) =
-                    (visible_indices.first(), visible_indices.last())
-                {
-                    let near = self.layout.cols as usize;
-                    for item in page
-                        .items
-                        .iter()
-                        .skip(last + 1)
-                        .take(near)
-                        .chain(page.items[..first].iter().rev().take(near))
+                    if let (Some(&first), Some(&last)) =
+                        (visible_indices.first(), visible_indices.last())
                     {
-                        self.queue_thumb(hwnd, item, tw, th);
+                        let near = self.layout.cols as usize;
+                        for item in page
+                            .items
+                            .iter()
+                            .skip(last + 1)
+                            .take(near)
+                            .chain(page.items[..first].iter().rev().take(near))
+                        {
+                            if self.needs_thumb(item) {
+                                to_queue.push((
+                                    item.item_id.clone(),
+                                    item.thumbnail_url(),
+                                    item.preview_url.clone(),
+                                ));
+                            }
+                        }
                     }
                 }
-                for idx in visible_indices {
-                    let item = &page.items[idx];
-                    let (card, thumb, dl_btn, details_btn) = self.card_rects(idx, dpi);
+                self.pending_thumbs.clear();
+                for (id, thumb_url, raw_url) in to_queue {
+                    self.queue_thumb_urls(id, thumb_url, raw_url, tw, th);
+                }
+                self.pump_thumb_workers(hwnd);
+
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if let Some(ref page) = self.page_data {
+                    for idx in visible_indices {
+                        let item = &page.items[idx];
+                    let r = self.card_rects(idx, dpi);
+                    let card = r.card;
+                    let thumb = r.thumb;
+                    let dl_btn = r.dl_btn;
+                    let steam_btn = r.steam_btn;
                     let hovered_card = matches!(
                         self.hovered,
-                        BrowseHit::CardDownload(i) | BrowseHit::CardDetails(i) if i == idx
+                        BrowseHit::CardDownload(i)
+                            | BrowseHit::CardSteam(i)
+                            | BrowseHit::CardDetails(i)
+                            if i == idx
                     );
                     let is_saved = saved_ids.contains(&item.item_id);
                     let is_this_downloading = active_download_id == Some(item.item_id.as_str());
@@ -1111,47 +1231,44 @@ impl BrowseState {
                     if hovered_card || is_this_downloading {
                         canvas.stroke_round_rect(thumb, px(8) as f32, COL_BORDER_FOCUS_ARGB, 1.5);
                     }
-                    let video = item.wallpaper_type() == "VIDEO";
-                    let mut badge = item.resolution_badge().unwrap_or("").to_string();
-                    if !video {
-                        badge = format!("{}  {badge}", item.wallpaper_type()).trim().into();
-                    }
-                    let chip = |text: &str, left: i32, top: i32| {
-                        let width = measure_text_width(hdc, fonts.micro, text) + px(16);
-                        let r = RECT {
+                    let type_label = item.wallpaper_type();
+                    let video = type_label == "VIDEO";
+                    let chip = |text: &str, left: i32, top: i32, bg: u32, fg: COLORREF| {
+                        let width = measure_text_width(hdc, fonts.micro, text) + px(14);
+                        let badge_r = RECT {
                             left,
                             top,
-                            right: (left + width).min(thumb.right - px(9)),
-                            bottom: top + px(23),
+                            right: (left + width).min(thumb.right - px(8)),
+                            bottom: top + px(22),
                         };
-                        canvas.fill_round_rect(r, px(5) as f32, argb(207, 15, 16, 17));
+                        canvas.fill_round_rect(badge_r, px(5) as f32, bg);
                         draw_text(
                             hdc,
                             fonts.micro,
                             text,
-                            r,
-                            COL_TEXT_WHITE,
+                            badge_r,
+                            fg,
                             DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
                         );
                     };
-                    if !badge.is_empty() {
-                        chip(&badge, thumb.left + px(10), thumb.top + px(10));
+                    chip(
+                        type_label,
+                        thumb.left + px(9),
+                        thumb.top + px(9),
+                        argb(207, 15, 16, 17),
+                        if video { COL_TEXT_WHITE } else { COL_WARNING },
+                    );
+                    if self.hovered == BrowseHit::CardDetails(idx) {
+                        chip("▶  Preview",thumb.left+px(9),thumb.bottom-px(32),argb(230,15,16,17),COL_TEXT_WHITE);
                     }
-                    if hovered_card {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        chip("Steam ↗", details_btn.right - px(82), thumb.top + px(10));
+                    if let Some(res) = item.resolution_badge() {
+                        let res_w = measure_text_width(hdc, fonts.micro, res) + px(14);
                         chip(
-                            &format!(
-                                "{} views   ·   {} favs{}",
-                                format_compact_count(item.views),
-                                format_compact_count(item.favorited),
-                                age_label(now, item.updated)
-                            ),
-                            thumb.left + px(10),
-                            thumb.bottom - px(33),
+                            res,
+                            (thumb.right - px(9) - res_w).max(thumb.left + px(8)),
+                            thumb.top + px(9),
+                            argb(224, 34, 72, 65),
+                            rgb(212, 245, 235),
                         );
                     }
                     let flags =
@@ -1166,59 +1283,170 @@ impl BrowseState {
                         hdc,
                         fonts.body_semi,
                         &item.title,
-                        row(7, 28, dl_btn.left - px(8)),
+                        row(6, 48, card.right - px(1)),
                         COL_TEXT_PRIMARY,
-                        flags,
+                        DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
-                    draw_text(
-                        hdc,
-                        fonts.small,
-                        &item.author,
-                        row(30, 48, dl_btn.left - px(8)),
-                        COL_TEXT_SECONDARY,
-                        flags,
-                    );
-                    let rating = rating_label(item.star_rating, item.votes);
-                    let info = format!(
-                        "{rating}    ·    {} subs    ·    {}",
-                        format_compact_count(item.subscriptions),
-                        format_bytes(item.file_size)
-                    );
-                    draw_text(
+                    let author = {
+                        let trimmed = item.author.trim();
+                        if trimmed.is_empty() {
+                            "Workshop creator"
+                        } else {
+                            trimmed
+                        }
+                    };
+                    let author_rect = row(48, 68, card.right - px(1));
+                    let ago_suffix = age_label(now, item.updated);
+                    if ago_suffix.is_empty() {
+                        draw_text(
+                            hdc,
+                            fonts.small,
+                            author,
+                            author_rect,
+                            COL_TEXT_SECONDARY,
+                            flags,
+                        );
+                    } else {
+                        let suffix_w = measure_text_width(hdc, fonts.small, &ago_suffix);
+                        let max_w = (author_rect.right - author_rect.left).max(0);
+                        let avail_author_w = (max_w - suffix_w).max(px(60).min(max_w));
+                        let author_w = (measure_text_width(hdc, fonts.small, author) + px(4))
+                            .min(avail_author_w);
+                        let name_rect = RECT {
+                            right: (author_rect.left + author_w).min(author_rect.right),
+                            ..author_rect
+                        };
+                        let time_rect = RECT {
+                            left: name_rect.right,
+                            ..author_rect
+                        };
+                        draw_text(
+                            hdc,
+                            fonts.small,
+                            author,
+                            name_rect,
+                            COL_TEXT_SECONDARY,
+                            flags,
+                        );
+                        if time_rect.right > time_rect.left {
+                            draw_text(
+                                hdc,
+                                fonts.small,
+                                &ago_suffix,
+                                time_rect,
+                                updated_color(now, item.updated),
+                                flags,
+                            );
+                        }
+                    }
+                    let sep_col = rgb(104, 110, 115);
+                    let size_txt = format_bytes(item.file_size);
+                    let size_col = size_color(item.file_size);
+                    let rating_rect = row(70, 88, card.right - px(1));
+                    let vote_word = if item.votes == 1 { "vote" } else { "votes" };
+                    let votes_compact = format_compact_count(item.votes);
+                    if item.star_rating > 0 {
+                        let stars_txt = format!("★ {} / 5", item.star_rating);
+                        let votes_txt = format!("  ({votes_compact} {vote_word})");
+                        draw_segments(
+                            hdc,
+                            fonts.micro,
+                            rating_rect,
+                            &[
+                                (&stars_txt, rating_color(item.star_rating)),
+                                (&votes_txt, COL_TEXT_SECONDARY),
+                                ("  ·  ", sep_col),
+                                (&size_txt, size_col),
+                            ],
+                            px(2),
+                        );
+                    } else if item.votes > 0 {
+                        let votes_txt = format!("{votes_compact} {vote_word}");
+                        draw_segments(
+                            hdc,
+                            fonts.micro,
+                            rating_rect,
+                            &[
+                                ("Unrated", COL_TEXT_MUTED),
+                                ("  ·  ", sep_col),
+                                (&votes_txt, COL_TEXT_SECONDARY),
+                                ("  ·  ", sep_col),
+                                (&size_txt, size_col),
+                            ],
+                            px(2),
+                        );
+                    } else {
+                        draw_segments(
+                            hdc,
+                            fonts.micro,
+                            rating_rect,
+                            &[
+                                ("Not rated", COL_TEXT_MUTED),
+                                ("  ·  ", sep_col),
+                                (&size_txt, size_col),
+                            ],
+                            px(2),
+                        );
+                    }
+                    let subs_txt = format_compact_count(item.subscriptions);
+                    let views_txt = format_compact_count(item.views);
+                    let favs_txt = format_compact_count(item.favorited);
+                    draw_segments(
                         hdc,
                         fonts.micro,
-                        &info,
-                        row(52, 73, card.right),
-                        COL_TEXT_MUTED,
-                        flags,
+                        row(89, 107, card.right - px(1)),
+                        &[
+                            (&subs_txt, rgb(122, 224, 192)),
+                            (" subs", rgb(142, 168, 160)),
+                            ("  ·  ", sep_col),
+                            (&views_txt, rgb(125, 196, 255)),
+                            (" views", rgb(140, 162, 184)),
+                            ("  ·  ", sep_col),
+                            (&favs_txt, rgb(248, 146, 178)),
+                            (" favs", rgb(184, 144, 158)),
+                        ],
+                        px(2),
                     );
                     let over = self.hovered == BrowseHit::CardDownload(idx);
-                    let (label, color, bg) = if is_this_downloading {
-                        ("Saving…", COL_WARNING, COL_WARNING_BG_ARGB)
+                    let dl_pressed = self.pressed == BrowseHit::CardDownload(idx);
+                    let (label, color, bg, border) = if is_this_downloading {
+                        ("Saving…", COL_WARNING, COL_WARNING_BG_ARGB, COL_WARNING_ARGB)
                     } else if is_saved {
                         (
                             if video { "Apply" } else { "Folder" },
                             COL_SUCCESS,
-                            COL_SUCCESS_BG_ARGB,
+                            if dl_pressed {
+                                argb(255, 25, 44, 39)
+                            } else if over {
+                                argb(255, 42, 72, 64)
+                            } else {
+                                COL_SUCCESS_BG_ARGB
+                            },
+                            if over {
+                                COL_SUCCESS_ARGB
+                            } else {
+                                argb(255, 63, 120, 102)
+                            },
                         )
                     } else {
                         (
                             if video { "Download" } else { "Save files" },
                             COL_TEXT_PRIMARY,
-                            COL_SURFACE_ALT_ARGB,
+                            if dl_pressed {
+                                COL_ACCENT_SOFT_ARGB
+                            } else if over {
+                                COL_SURFACE_HOVER_ARGB
+                            } else {
+                                COL_SURFACE_ALT_ARGB
+                            },
+                            if over {
+                                COL_BORDER_FOCUS_ARGB
+                            } else {
+                                COL_BORDER_ARGB
+                            },
                         )
                     };
-                    canvas.fill_round_rect(
-                        dl_btn,
-                        px(6) as f32,
-                        if self.pressed == BrowseHit::CardDownload(idx) {
-                            COL_ACCENT_PRESSED_ARGB
-                        } else if over {
-                            COL_SURFACE_HOVER_ARGB
-                        } else {
-                            bg
-                        },
-                    );
+                    canvas.fill_stroke_round_rect(dl_btn, px(6) as f32, bg, border, 1.0);
                     draw_text(
                         hdc,
                         fonts.small_semi,
@@ -1227,6 +1455,38 @@ impl BrowseState {
                         color,
                         DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                     );
+                    let steam_over = self.hovered == BrowseHit::CardSteam(idx);
+                    let steam_pressed = self.pressed == BrowseHit::CardSteam(idx);
+                    canvas.fill_stroke_round_rect(
+                        steam_btn,
+                        px(6) as f32,
+                        if steam_pressed {
+                            COL_ACCENT_SOFT_ARGB
+                        } else if steam_over {
+                            COL_SURFACE_HOVER_ARGB
+                        } else {
+                            COL_INPUT_BG_ARGB
+                        },
+                        if steam_over {
+                            COL_BORDER_FOCUS_ARGB
+                        } else {
+                            COL_BORDER_ARGB
+                        },
+                        1.0,
+                    );
+                    draw_text(
+                        hdc,
+                        fonts.small_semi,
+                        "Steam ↗",
+                        steam_btn,
+                        if steam_over {
+                            COL_TEXT_PRIMARY
+                        } else {
+                            COL_TEXT_SECONDARY
+                        },
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                    );
+                    }
                 }
 
                 unsafe {
@@ -1288,9 +1548,11 @@ impl BrowseState {
         draw_text(
             hdc,
             fonts.small,
-            &if !is_busy && status_text == "Select a preview to open it on Steam." {
+            &if !is_busy && status_text == "Click artwork to preview. Esc closes the preview." {
                 match self.hovered {
-                    BrowseHit::CardDetails(i) | BrowseHit::CardDownload(i) => self
+                    BrowseHit::CardDetails(i)
+                    | BrowseHit::CardDownload(i)
+                    | BrowseHit::CardSteam(i) => self
                         .page_data
                         .as_ref()
                         .and_then(|p| p.items.get(i))
@@ -1341,10 +1603,15 @@ impl BrowseState {
             self.pressed == BrowseHit::PrevPageBtn,
             dpi,
         );
+        let focused=unsafe {windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus()==self.page_edit};
+        canvas.fill_stroke_round_rect(self.layout.page_field,scale(6,dpi) as f32,COL_INPUT_BG_ARGB,
+            if focused {COL_BORDER_FOCUS_ARGB} else {COL_BORDER_ARGB},1.);
+        draw_sec_btn(hdc,canvas,fonts,self.layout.go_btn,"Go",self.hovered==BrowseHit::JumpPage,
+            self.pressed==BrowseHit::JumpPage,dpi);
         draw_text(
             hdc,
             fonts.small_semi,
-            &format!("Page {cur_p} / {tot_p}"),
+            &format!("/ {tot_p}"),
             page_label,
             COL_TEXT_SECONDARY,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -1503,6 +1770,58 @@ fn show_popup_menu(hwnd: HWND, anchor: RECT, items: &[(&str, bool)]) -> Option<u
     }
 }
 
+fn draw_segments(hdc: HDC, font: HFONT, rect: RECT, segments: &[(&str, COLORREF)], pad: i32) {
+    let mut x = rect.left;
+    let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+    for &(text, color) in segments {
+        if text.is_empty() || x >= rect.right {
+            break;
+        }
+        let w = measure_text_width(hdc, font, text);
+        let seg_rect = RECT {
+            left: x,
+            right: (x + w + pad).min(rect.right),
+            ..rect
+        };
+        draw_text(hdc, font, text, seg_rect, color, flags);
+        x += w;
+    }
+}
+
+fn rating_color(stars: u32) -> COLORREF {
+    match stars {
+        4..=5 => rgb(250, 204, 21),
+        3 => rgb(234, 179, 88),
+        1..=2 => rgb(235, 148, 114),
+        _ => COL_TEXT_MUTED,
+    }
+}
+
+fn size_color(bytes: u64) -> COLORREF {
+    const MB: u64 = 1024 * 1024;
+    if bytes >= 1024 * MB {
+        rgb(245, 152, 114)
+    } else if bytes >= 250 * MB {
+        rgb(234, 192, 122)
+    } else {
+        rgb(152, 198, 224)
+    }
+}
+
+fn updated_color(now: u64, updated: u64) -> COLORREF {
+    if updated == 0 {
+        return COL_TEXT_MUTED;
+    }
+    let days = now.saturating_sub(updated) / 86400;
+    if days <= 1 {
+        rgb(154, 214, 186)
+    } else if days <= 6 {
+        rgb(164, 178, 192)
+    } else {
+        COL_TEXT_MUTED
+    }
+}
+
 fn age_label(now: u64, updated: u64) -> String {
     if updated == 0 {
         return String::new();
@@ -1515,8 +1834,9 @@ fn age_label(now: u64, updated: u64) -> String {
         60..=364 => format!("{}mo ago", days / 30),
         _ => format!("{}y ago", days / 365),
     };
-    format!("   ·   Updated {ago}")
+    format!("  ·  Updated {ago}")
 }
+#[cfg(test)]
 fn rating_label(stars: u32, votes: u64) -> String {
     let label = if votes == 1 { "vote" } else { "votes" };
     let total = format_compact_count(votes);
@@ -1538,6 +1858,31 @@ mod card_tests {
         assert_eq!(rating_label(0, 0), "Not rated");
         assert_eq!(rating_label(0, 1), "Unrated   ·   1 vote");
         assert_eq!(rating_label(5, 19), "★ 5 / 5   (19 votes)");
+    }
+    #[test]
+    fn stat_colors_are_intuitive() {
+        assert_eq!(rating_color(5), rgb(250, 204, 21));
+        assert_eq!(rating_color(4), rgb(250, 204, 21));
+        assert_eq!(rating_color(3), rgb(234, 179, 88));
+        assert_eq!(rating_color(1), rgb(235, 148, 114));
+        assert_eq!(rating_color(0), COL_TEXT_MUTED);
+        const MB: u64 = 1024 * 1024;
+        assert_eq!(size_color(50 * MB), rgb(152, 198, 224));
+        assert_eq!(size_color(300 * MB), rgb(234, 192, 122));
+        assert_eq!(size_color(1200 * MB), rgb(245, 152, 114));
+        assert_eq!(updated_color(1_000_000, 0), COL_TEXT_MUTED);
+        assert_eq!(updated_color(1_000_000, 1_000_000 - 86_400), rgb(154, 214, 186));
+        assert_eq!(updated_color(1_000_000, 1_000_000 - 3 * 86_400), rgb(164, 178, 192));
+        assert_eq!(updated_color(1_000_000, 1_000_000 - 10 * 86_400), COL_TEXT_MUTED);
+    }
+    #[test]
+    fn age_formats_relative_time() {
+        assert_eq!(age_label(1_000_000, 0), "");
+        assert_eq!(age_label(1_000_000, 1_000_000), "  ·  Updated today");
+        assert_eq!(age_label(1_000_000, 1_000_000 - 86_400), "  ·  Updated yesterday");
+        assert_eq!(age_label(1_000_000, 1_000_000 - 3 * 86_400), "  ·  Updated 3d ago");
+        assert_eq!(age_label(10_000_000, 10_000_000 - 90 * 86_400), "  ·  Updated 3mo ago");
+        assert_eq!(age_label(50_000_000, 50_000_000 - 400 * 86_400), "  ·  Updated 1y ago");
     }
     #[test]
     fn ranks_without_changing_steam_order() {
@@ -1565,13 +1910,27 @@ mod responsive_tests {
 
     use super::*;
     #[test]
+    fn page_entry_checks_bounds_and_loading() {
+        let mut state=BrowseState::new(null_mut(),null_mut());
+        assert_eq!(state.target_page("1"),None);
+        state.page_data=Some(BrowsePage {items:vec![],total_pages:1000,current_page:1,total_count:20000});
+        for v in ["","0","1001","-1","oops","4294967296"] { assert_eq!(state.target_page(v),None); }
+        assert_eq!(state.target_page(" 57 "),Some(57));
+        assert_eq!(state.target_page("1000"),Some(1000));
+        state.loading=true;
+        assert_eq!(state.target_page("1"),None);
+    }
+
+    #[test]
     fn actions_remain_on_screen() {
         for dpi in [96, 120, 144, 192] {
-            for width in [704, 744, 790, 920, 955, 1059, 1060, 1224, 1536, 1920] {
-                let mut state = BrowseState::new(null_mut());
+            for width in [704, 744, 790, 920, 955, 1059, 1060, 1224, 1536, 1920, 2560] {
+                let mut state = BrowseState::new(null_mut(), null_mut());
                 let w = scale(width, dpi);
                 state.recompute_layout(w, scale(750, dpi), scale(66, dpi), dpi, false);
                 let l = &state.layout;
+                if width >= 920 {assert!(l.rail>0 && l.cols >= 3); }
+                if width >= 1060 { assert!(l.cols >= 4); }
                 let controls = [
                     l.search_box,
                     l.search_btn,
@@ -1583,6 +1942,7 @@ mod responsive_tests {
                     l.res_btn,
                     l.cat_btn,
                     l.rating_btn,
+                    l.prev_btn,l.page_field,l.page_label,l.go_btn,l.next_btn,
                 ];
                 for (idx, a) in controls.iter().enumerate() {
                     assert!(a.left >= 0 && a.right <= w && a.right > a.left);
@@ -1596,8 +1956,21 @@ mod responsive_tests {
                         );
                     }
                 }
-                let (last, _, button, _) = state.card_rects((l.cols - 1) as usize, dpi);
-                assert!(last.right <= l.grid_viewport.right && button.right <= last.right);
+                let last = state.card_rects((l.cols - 1) as usize, dpi);
+                assert!(
+                    last.card.right <= l.grid_viewport.right
+                        && last.dl_btn.left >= last.card.left
+                        && last.dl_btn.right <= last.steam_btn.left
+                        && last.steam_btn.right <= last.card.right
+                        && last.steam_btn.bottom <= last.card.bottom
+                        && last.dl_btn.bottom <= last.card.bottom
+                );
+                if width == 1920 {
+                    assert_eq!(l.cols, 5);
+                }
+                if width == 1536 {
+                    assert_eq!(l.cols, 4);
+                }
             }
         }
     }

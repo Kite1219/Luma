@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 
+mod avatar;
 mod browse_ui;
 mod config;
 mod image_util;
 mod library;
 mod parser;
+mod preview;
 mod scroll;
 mod signin;
 mod steam_api;

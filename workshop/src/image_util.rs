@@ -15,7 +15,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     InterpolationModeHighQualityBicubic, PixelOffsetModeHalf, UnitPixel,
 };
 
-unsafe fn sh_create_mem_stream(data: &[u8]) -> *mut c_void {
+pub(crate) unsafe fn sh_create_mem_stream(data: &[u8]) -> *mut c_void {
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleHandleA, GetProcAddress, LoadLibraryA,
     };
@@ -35,7 +35,7 @@ unsafe fn sh_create_mem_stream(data: &[u8]) -> *mut c_void {
 }
 
 /// Calls IUnknown::Release on a raw COM interface pointer.
-unsafe fn com_release(ptr: *mut c_void) {
+pub(crate) unsafe fn com_release(ptr: *mut c_void) {
     if ptr.is_null() {
         return;
     }
