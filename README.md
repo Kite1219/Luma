@@ -10,6 +10,8 @@ Play a video or GIF behind your desktop icons. Find animated wallpapers on Steam
 
 ## Get started
 
+**No Steam sign-in is needed** to play local videos or GIFs, browse public listings, or preview public artwork. [Why does Luma ask me to sign in for downloads?](#why-does-luma-ask-me-to-sign-in-for-downloads)
+
 1. Download the ZIP and extract the **whole Luma folder** somewhere writable. Run **Luma.exe**. The included Moonrise loop works offline. This build is unsigned.
 2. **Use your own file** by right-clicking the moon in the Windows tray and choosing **Choose GIF or video**. Or open **Workshop and library…**, find a video, choose **Download**, then **Apply**.
 3. Close the Workshop to release its memory. Press **Win+D** to see your wallpaper. Use the tray menu to pause, change import options, enable **Start with Windows**, or exit.
@@ -49,11 +51,30 @@ One 15.08-second sample on a Windows 11 laptop playing a personal loop with Work
 
 To repeat the measurement, install Python and psutil, close Workshop, leave the wallpaper visible and run `python tools/bench.py 15` in a small terminal from the repository root. A covered desktop may pause playback.
 
-## Imports, storage and Steam
+## Why does Luma ask me to sign in for downloads?
+
+A public Workshop listing shows the creator’s description and preview. Getting the actual wallpaper files is a separate request. Luma uses [SteamCMD](https://developer.valvesoftware.com/wiki/SteamCMD), Valve’s command-line client, to make that request with your Steam account. Steam decides which files you can download and may require you to own Wallpaper Engine. Opening Workshop sets up SteamCMD in the Luma folder. It has its own session, so you may see a prompt even if the Steam desktop app is already signed in.
+
+### What happens when you sign in
+
+1. **You choose Download or Sign in.** If a saved session is available, Luma can reuse it for downloads. Otherwise, Luma opens its own sign-in dialog.
+2. **Luma handles your input locally.** The dialog belongs to Luma. It reads your account name, password and any Steam Guard code you enter, then passes them to SteamCMD on your PC. SteamCMD communicates with Steam. Luma has no sign-in server.
+3. **Steam confirms access.** You may need to approve the request in the Steam mobile app. Only approve a sign-in you initiated and recognize. See [Steam’s account security recommendations](https://help.steampowered.com/en/faqs/view/6639-EB3C-EC79-FF60).
+
+### What stays on your PC
+
+Luma passes your account name on the SteamCMD command line. Your password and Guard code go through a local input pipe. Luma clears the input field and its temporary credential buffers after submission and does not write those secrets to its settings or download log. Your account name can appear in the log.
+
+SteamCMD can save a reusable session under `tools/steamcmd/`. **Keep that folder private.** To share Luma, send the [clean release ZIP](https://github.com/Kite1219/Luma/releases/latest/download/Luma-win-x64.zip). On a shared PC, choose **Sign out** in Luma to clear all Steam logins saved by Luma’s SteamCMD. Your downloaded wallpapers and Steam desktop session stay in place.
+
+### How to verify it yourself
+
+The [sign-in dialog](workshop/src/ui.rs), [SteamCMD input handling](workshop/src/signin.rs) and [download and sign-out code](workshop/src/steamcmd.rs) are public. Anyone can inspect the source. The release is unsigned, so reading the code alone cannot prove which code a downloaded executable runs. You can [build Luma from source](#build-from-source) or skip sign-in entirely and use local files.
+
+## Imports and storage
 
 - **Quality.** The default import prepares the first 15 seconds at 24 fps. Smooth targets 30 fps. Eco uses half resolution at 15 fps. Choose 15, 30 or 60 seconds from **Import options**. Imports center-crop to your display, remove audio and use lossy JPEG compression.
 - **Storage.** The prepared personal loop is capped at 256 MiB. Replacing it can temporarily require another 256 MiB. Downloaded originals, SteamCMD and FFmpeg take additional space. Playback reuses the prepared loop.
-- **Steam.** Opening Workshop sets up SteamCMD inside the app folder. Public browsing works without signing in. Downloads can require a Steam account, Steam Guard and ownership of Wallpaper Engine. Sign in through Luma’s dialog. Keep the app folder private because SteamCMD can retain session data. Use **Sign out** before sharing a computer.
 - **FFmpeg.** The first personal import uses PowerShell to fetch FFmpeg and verify the package and executable hashes. You can also supply a compatible executable at `tools/ffmpeg.exe`.
 
 ## Build from source
