@@ -31,6 +31,7 @@ pub struct Clip {
     pub height: usize,
     pub count: usize,
     pub fps: u32,
+    pub tick: u32,
     packet: Vec<u8>,
     pub pixels: Vec<u8>,
 }
@@ -61,6 +62,7 @@ impl Clip {
         let mut clip = Self {
             input,
             end,
+            tick: 0,
             current: START,
             next: START,
             left: 0,
@@ -79,7 +81,11 @@ impl Clip {
         self.packet = Vec::new();
         self.pixels = Vec::new();
     }
+    pub fn has_buffers(&self) -> bool {
+        self.pixels.capacity() > 0 || self.packet.capacity() > 0
+    }
     pub fn advance(&mut self) -> io::Result<bool> {
+        self.tick = self.tick.saturating_add(1);
         if self.left > 0 {
             self.left -= 1;
             return Ok(false);
@@ -101,6 +107,9 @@ impl Clip {
             || offset + 8 + size > self.end
         {
             return Err(invalid());
+        }
+        if offset == START {
+            self.tick = 0;
         }
         self.current = offset;
         self.next = offset + 8 + size;

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -51,7 +51,7 @@ use crate::config::{
     centered_window_rect, clamp_window_rect, AppConfig, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
 };
 use crate::image_util::{
-    decode_bytes_to_thumbnail, decode_file_to_thumbnail, OwnedBitmap, ThumbnailCache,
+    decode_bytes_to_thumbnail, library_thumbnail, OwnedBitmap, ThumbnailCache,
 };
 use crate::library::{find_existing_item_folder, scan_directory, LibSelection, WallpaperEntry};
 use crate::parser::{format_bytes, parse_workshop_input};
@@ -228,6 +228,7 @@ impl Default for Layout {
 struct AppState {
     pending: Option<(String, String, String, u64)>,
     applying: bool,
+    applying_kind: Option<String>,
     hwnd: HWND,
     dpi: u32,
     fonts: FontSet,
@@ -266,6 +267,7 @@ struct AppState {
     lib_selection: LibSelection,
     thumb_cache: ThumbnailCache,
     inflight_thumbs: HashSet<String>,
+    failed_art: HashSet<String>,
     scroll_y: i32,
 
     // UI interaction
@@ -734,6 +736,7 @@ unsafe extern "system" fn main_wnd_proc(
         let mut state = Box::new(AppState {
             pending: None,
             applying: false,
+            applying_kind: None,
             hwnd,
             dpi,
             fonts,
@@ -766,6 +769,7 @@ unsafe extern "system" fn main_wnd_proc(
             lib_selection: LibSelection::new(),
             thumb_cache: ThumbnailCache::new(36),
             inflight_thumbs: HashSet::new(),
+            failed_art: HashSet::new(),
             scroll_y: 0,
             active_tab: ActiveTab::Downloader,
             browse: BrowseState::new(search_edit,page_edit),
@@ -827,9 +831,17 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_ERASEBKGND => 1,
         n if n==WM_APP+11=>{
-         if state.applying{state.applying=false;
-          if wparam!=0{state.set_status("Wallpaper applied. Close Luma to keep only the tray player.", StatusTone::Success);}
-          else{state.set_status("Wallpaper could not be prepared. Your previous loop is unchanged.",StatusTone::Error);}
+         if state.applying{
+          state.applying=false;
+          let kind = state.applying_kind.take();
+          if wparam!=0{
+           state.set_status("Wallpaper applied. Close Luma to keep only the tray player.", StatusTone::Success);
+          } else {
+           let detail = read_luma_import_error();
+           let (status_msg, log_msg) = format_apply_error(kind.as_deref(), detail.as_deref());
+           state.set_status(&status_msg, StatusTone::Error);
+           state.push_log(log_msg);
+          }
           InvalidateRect(hwnd,null(),0);
          }0
         }
@@ -1074,8 +1086,21 @@ unsafe extern "system" fn main_wnd_proc(
                             );
                         }
                         BrowseAction::Preview(item) => {
-                            let local = state.library.iter().find(|e| !e.is_from_cache && e.matches_item(&item.item_id,&item.title,item.file_size));
-                            crate::preview::open(hwnd,&item.title,&item.preview_url,local);
+                            let local = state
+                                .library
+                                .iter()
+                                .find(|e| {
+                                    !e.is_from_cache
+                                        && e.matches_item(&item.item_id, &item.title, item.file_size)
+                                })
+                                .or_else(|| {
+                                    state.library.iter().find(|e| {
+                                        e.is_from_cache
+                                            && !e.item_id.is_empty()
+                                            && e.item_id == item.item_id
+                                    })
+                                });
+                            crate::preview::open(hwnd, &item.title, &item.preview_url, local);
                         }
                         BrowseAction::OpenDetails(item) => {
                             let url = format!(
@@ -1271,7 +1296,7 @@ unsafe extern "system" fn main_wnd_proc(
                         .position(|e| e.item_id == outcome.item_id && !e.is_from_cache)
                     {
                         state.select_library_item(pos);
-                        state.set_status("Saved to your library. Select Apply wallpaper to play a video.",StatusTone::Success);
+                        state.set_status("Saved to your library. Select Apply wallpaper to play it.",StatusTone::Success);
                     }
                 }
                 Err(DownloadError::Cancelled) => {
@@ -1325,10 +1350,8 @@ unsafe extern "system" fn main_wnd_proc(
             state.inflight_thumbs.remove(&data.key);
             if let Some(bmp) = data.bitmap {
                 state.thumb_cache.insert(data.key, bmp);
-                if state.active_tab == ActiveTab::Downloader {
-                    InvalidateRect(hwnd, &state.layout.lib_viewport, 0);
-                }
-            }
+            }else{state.failed_art.insert(data.key);}
+            if state.active_tab==ActiveTab::Downloader {InvalidateRect(hwnd,null(),0); }
             0
         }
         WM_APP_BROWSE_DONE => {
@@ -1411,7 +1434,12 @@ impl AppState {
                 .start_fetch(self.hwnd, self.config.default_app_id.clone(), text, true);
         }
     }
-    fn apply(&mut self, media: &Path) {
+    fn apply_entry(&mut self, entry: &WallpaperEntry) {
+        if let Some(ref media) = entry.main_file {
+            self.apply_with_kind(media, Some(&entry.wallpaper_type));
+        }
+    }
+    fn apply_with_kind(&mut self, media: &Path, kind: Option<&str>) {
         if self.applying {
             self.set_status("Already preparing a wallpaper…", StatusTone::Info);
             return;
@@ -1432,26 +1460,41 @@ impl AppState {
             data: text.as_ptr(),
         };
         let mut ok = 0usize;
-        unsafe {
-            let player = FindWindowW(to_wide("LumaTray").as_ptr(), null());
-            if !player.is_null() {
-                SendMessageTimeoutW(
-                    player,
-                    WM_COPYDATA,
-                    self.hwnd as usize,
-                    &data as *const _ as isize,
-                    SMTO_ABORTIFHUNG,
-                    2000,
-                    &mut ok,
-                );
+        let player = unsafe { FindWindowW(to_wide("LumaTray").as_ptr(), null()) };
+        if player.is_null() {
+            self.set_status(
+                "Luma player isn't running. Launch Luma.exe to apply wallpapers.",
+                StatusTone::Warning,
+            );
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
             }
+            return;
+        }
+        unsafe {
+            SendMessageTimeoutW(
+                player,
+                WM_COPYDATA,
+                self.hwnd as usize,
+                &data as *const _ as isize,
+                SMTO_ABORTIFHUNG,
+                2000,
+                &mut ok,
+            );
         }
         if ok == 1 {
             self.applying = true;
-            self.set_status("Preparing your wallpaper…", StatusTone::Info);
+            let norm = kind.map(|s| s.to_ascii_lowercase());
+            self.applying_kind = norm.clone();
+            let msg = match norm.as_deref() {
+                Some("scene") => "Preparing experimental Scene wallpaper…",
+                Some("web") => "Preparing experimental Web wallpaper…",
+                _ => "Preparing your wallpaper…",
+            };
+            self.set_status(msg, StatusTone::Info);
         } else {
             self.set_status(
-                "Use a local video or GIF. Wait for any active import to finish.",
+                "Couldn't apply right now. Wait for any active import and verify the file is inside wallpapers\\.",
                 StatusTone::Warning,
             );
         }
@@ -1952,6 +1995,7 @@ impl AppState {
         self.browse.hovered = BrowseHit::None;
         self.browse.pressed = BrowseHit::None;
         self.browse.set_visible(tab == ActiveTab::Workshop);
+        if tab==ActiveTab::Downloader {self.refresh_library();}
         if tab == ActiveTab::Workshop && !self.browse.loaded_once {
             let search = get_window_text(self.browse.search_edit);
             self.browse
@@ -2006,7 +2050,7 @@ impl AppState {
         }
         if self.has_preview_actions() {
             let has_folder = self.preview_local_folder().is_some();
-            if point_in_rect(x,y,l.preview_thumb) {return HitId::PreviewMedia;}
+            if point_in_rect(x,y,l.preview_thumb) && !matches!(&self.preview,PreviewSource::Local(e) if e.artwork().is_none()) {return HitId::PreviewMedia;}
             if point_in_rect(x, y, l.preview_open_btn) && self.preview_can_open_primary() {
                 return HitId::PreviewOpenBtn;
             }
@@ -2081,30 +2125,24 @@ impl AppState {
         }
     }
 
-    fn preview_local_folder(&self) -> Option<PathBuf> {
+    fn preview_local_entry(&self) -> Option<&WallpaperEntry> {
         match &self.preview {
-            PreviewSource::Local(e) => Some(e.folder.clone()),
-            PreviewSource::Remote(m) => {
-                if let Some(entry) = self
-                    .library
-                    .iter()
-                    .find(|e| e.matches_item(&m.item_id, &m.title, m.file_size))
-                {
-                    return Some(entry.folder.clone());
-                }
-                find_existing_item_folder(&self.config.save_path_buf(), &m.item_id).or_else(|| {
-                    self.steamcmd_path.as_ref().and_then(|exe| {
-                        let p = workshop_content_dir(exe, &m.app_id).join(&m.item_id);
-                        if p.is_dir() {
-                            Some(p)
-                        } else {
-                            None
-                        }
-                    })
-                })
-            }
+            PreviewSource::Local(e) => Some(e),
+            PreviewSource::Remote(m) => self
+                .library
+                .iter()
+                .find(|e| e.matches_item(&m.item_id, &m.title, m.file_size))
+                .or_else(|| {
+                    self.library
+                        .iter()
+                        .find(|e| e.is_from_cache && !e.item_id.is_empty() && e.item_id == m.item_id)
+                }),
             PreviewSource::None => None,
         }
+    }
+
+    fn preview_local_folder(&self) -> Option<PathBuf> {
+        self.preview_local_entry().map(|e| e.folder.clone())
     }
 
     fn preview_can_open_primary(&self) -> bool {
@@ -2233,21 +2271,31 @@ impl AppState {
             },
             HitId::PreviewOpenBtn => match &self.preview.clone() {
                 PreviewSource::Local(e) => {
-                    if !e.wallpaper_type.eq_ignore_ascii_case("video") {
+                    if !e.playable() {
                         shell_open(&e.folder.to_string_lossy());
                     } else if e.is_from_cache {
                         self.import_entry(e.clone());
-                    } else if let Some(ref media) = e.main_file {
-                        self.apply(media);
+                    } else if e.main_file.is_some() {
+                        self.apply_entry(e);
                     } else {
                         shell_open(&e.folder.to_string_lossy());
                     }
                 }
                 PreviewSource::Remote(m) => {
-                    if let Some(dir) = self.preview_local_folder() {
+                    if let Some(entry) = self.preview_local_entry().cloned() {
+                        if entry.is_from_cache {
+                            self.import_entry(entry);
+                        } else if entry.playable() && entry.main_file.is_some() {
+                            self.apply_entry(&entry);
+                        } else {
+                            shell_open(&entry.folder.to_string_lossy());
+                        }
+                    } else if let Some(dir) =
+                        find_existing_item_folder(&self.config.save_path_buf(), &m.item_id)
+                    {
                         if let Some(entry) = crate::library::inspect_wallpaper_folder(&dir, false) {
-                            if let Some(ref media) = entry.main_file {
-                                self.apply(media);
+                            if entry.playable() && entry.main_file.is_some() {
+                                self.apply_entry(&entry);
                                 return;
                             }
                         }
@@ -2275,6 +2323,7 @@ impl AppState {
             HitId::RefreshLibBtn => {
                 self.thumb_cache.clear();
                 self.inflight_thumbs.clear();
+                self.failed_art.clear();
                 self.refresh_library();
                 self.set_status("Library refreshed.", StatusTone::Neutral);
             }
@@ -2339,12 +2388,12 @@ impl AppState {
             HitId::LibRowAction(idx) => {
                 self.select_library_item(idx);
                 if let Some(entry) = self.library.get(idx).cloned() {
-                    if !entry.wallpaper_type.eq_ignore_ascii_case("video") {
+                    if !entry.playable() {
                         shell_open(&entry.folder.to_string_lossy());
                     } else if entry.is_from_cache {
                         self.import_entry(entry);
-                    } else if let Some(ref media) = entry.main_file {
-                        self.apply(media);
+                    } else if entry.main_file.is_some() {
+                        self.apply_entry(&entry);
                     } else {
                         shell_open(&entry.folder.to_string_lossy());
                     }
@@ -2352,10 +2401,15 @@ impl AppState {
             }
             HitId::LibRowDelete(idx) => {
                 if let Some(entry) = self.library.get(idx).cloned() {
+                    let noun = if entry.loose {
+                        "file"
+                    } else {
+                        "project folder"
+                    };
                     let msg = to_wide(&format!(
-                        "Delete this wallpaper folder permanently?\n\n{}\n{}",
+                        "Permanently delete this {noun}?\n\n{}\n{}",
                         entry.title,
-                        entry.folder.display()
+                        entry.key().display()
                     ));
                     let title = to_wide("Delete Wallpaper");
                     let resp = unsafe {
@@ -2369,12 +2423,22 @@ impl AppState {
                     if resp == 6
                     /* IDYES */
                     {
-                        match std::fs::remove_dir_all(&entry.folder) {
+                        unsafe { crate::preview::close(self.hwnd) };
+                        match entry.delete() {
                             Ok(_) => {
-                                self.push_log(format!("Deleted {}", entry.folder.display()));
-                                self.set_status("Deleted wallpaper folder.", StatusTone::Neutral);
-                                self.selected_lib_idx = None;
-                                if matches!(&self.preview, PreviewSource::Local(p) if p.folder == entry.folder)
+                                self.push_log(format!("Deleted {}", entry.key().display()));
+                                self.set_status(
+                                    if entry.loose {
+                                        "Deleted wallpaper file."
+                                    } else {
+                                        "Deleted wallpaper folder."
+                                    },
+                                    StatusTone::Neutral,
+                                );
+                                if self.selected_lib_idx == Some(idx) {
+                                    self.selected_lib_idx = None;
+                                }
+                                if matches!(&self.preview, PreviewSource::Local(p) if p.key() == entry.key())
                                 {
                                     self.preview = PreviewSource::None;
                                     self.preview_thumb = None;
@@ -2414,14 +2478,14 @@ impl AppState {
         }
         let body = if count == 1 {
             format!(
-                "Delete this wallpaper folder permanently? ({})\n\n{}\n{}",
+                "Permanently delete this file or project folder? ({})\n\n{}\n{}",
                 format_bytes(total_bytes),
                 entries[0].title,
-                entries[0].folder.display()
+                entries[0].key().display()
             )
         } else {
             format!(
-                "Delete {} selected wallpapers permanently? ({})\n\n{}\nThis removes their folders from disk.",
+                "Delete {} selected wallpapers permanently? ({})\n\n{}\nThis deletes each selected file or entire project folder from disk.",
                 count,
                 format_bytes(total_bytes),
                 preview_names
@@ -2447,14 +2511,15 @@ impl AppState {
             return;
         }
 
+        unsafe { crate::preview::close(self.hwnd) };
         let mut deleted = 0usize;
         let mut failed = 0usize;
         for entry in &entries {
-            match std::fs::remove_dir_all(&entry.folder) {
+            match entry.delete() {
                 Ok(_) => {
                     deleted += 1;
-                    self.push_log(format!("Deleted {}", entry.folder.display()));
-                    if matches!(&self.preview, PreviewSource::Local(p) if p.folder == entry.folder)
+                    self.push_log(format!("Deleted {}", entry.key().display()));
+                    if matches!(&self.preview, PreviewSource::Local(p) if p.key() == entry.key())
                     {
                         self.preview = PreviewSource::None;
                         self.preview_thumb = None;
@@ -2464,7 +2529,7 @@ impl AppState {
                     failed += 1;
                     self.push_log(format!(
                         "Failed to delete {}: {e}",
-                        entry.folder.display()
+                        entry.key().display()
                     ));
                 }
             }
@@ -2619,11 +2684,8 @@ impl AppState {
             .find(|e| e.matches_item(&item_id, &title, expected_bytes))
             .cloned()
         {
-            if let Some(media) = e
-                .main_file
-                .filter(|_| e.wallpaper_type.eq_ignore_ascii_case("video"))
-            {
-                self.apply(&media);
+            if e.playable() && e.main_file.is_some() {
+                self.apply_entry(&e);
             } else {
                 shell_open(&e.folder.to_string_lossy());
             }
@@ -2754,15 +2816,16 @@ impl AppState {
             }
         }
 
-        let old_paths: Vec<PathBuf> = self.library.iter().map(|e| e.folder.clone()).collect();
-        let new_paths: Vec<PathBuf> = items.iter().map(|e| e.folder.clone()).collect();
+        let old_paths: Vec<PathBuf> = self.library.iter().map(|e| e.key().to_owned()).collect();
+        let new_paths: Vec<PathBuf> = items.iter().map(|e| e.key().to_owned()).collect();
         self.lib_selection.retain_by_paths(&old_paths, &new_paths);
 
-        self.library = items;
-        if let Some(sel) = self.selected_lib_idx {
-            if sel >= self.library.len() {
-                self.selected_lib_idx = None;
-            }
+        let selected=self.selected_lib_idx.and_then(|i|old_paths.get(i)).and_then(|old|new_paths.iter().position(|p|p==old));
+        self.library=items;
+        self.selected_lib_idx=selected;
+        if matches!(self.preview,PreviewSource::Local(_)) {
+            if let Some(i)=selected { self.select_library_item(i); }
+            else { self.preview=PreviewSource::None; self.preview_thumb=None; }
         }
         let max_s = self.max_scroll_y();
         if self.scroll_y > max_s {
@@ -2780,23 +2843,23 @@ impl AppState {
         self.preview_thumb = entry
             .preview_file
             .as_deref()
-            .and_then(|p| decode_file_to_thumbnail(p, target_w, target_h, COL_THUMB_BG_ARGB));
+            .and_then(|p| library_thumbnail(p, target_w, target_h, COL_THUMB_BG_ARGB));
         self.preview = PreviewSource::Local(entry);
     }
 
     fn ensure_row_thumb(&mut self, entry: &WallpaperEntry, tw: i32, th: i32) {
-        let Some(ref path) = entry.preview_file else {
+        let Some(path) = entry.artwork() else {
             return;
         };
         let key = format!("{}|{}x{}", path.display(), tw, th);
-        if self.thumb_cache.get(&key).is_some() || self.inflight_thumbs.contains(&key) {
+        if self.inflight_thumbs.len()>=2 || self.failed_art.contains(&key) || self.thumb_cache.get(&key).is_some() || self.inflight_thumbs.contains(&key) {
             return;
         }
         self.inflight_thumbs.insert(key.clone());
         let p = path.clone();
         let hwnd_raw = self.hwnd as usize;
         std::thread::spawn(move || {
-            let bitmap = decode_file_to_thumbnail(&p, tw, th, COL_THUMB_BG_ARGB);
+            let bitmap = crate::image_util::library_thumbnail(&p,tw,th,COL_THUMB_BG_ARGB);
             post_boxed(
                 hwnd_raw as HWND,
                 WM_APP_LIB_THUMB,
@@ -2890,23 +2953,13 @@ impl AppState {
                         self.paint_log_panel(mem_dc, &canvas, d);
                     }
                 } else {
-                    let mut saved_ids: HashSet<String> = self
-                        .library
-                        .iter()
-                        .filter(|e| !e.is_from_cache && !e.item_id.is_empty())
-                        .map(|e| e.item_id.clone())
-                        .collect();
-                    if let Some(page) = &self.browse.page_data {
-                        for item in &page.items {
-                            if self
-                                .library
-                                .iter()
-                                .any(|e| e.matches_item(&item.item_id, &item.title, item.file_size))
-                            {
-                                saved_ids.insert(item.item_id.clone());
-                            }
-                        }
-                    }
+                    let page_items = self
+                        .browse
+                        .page_data
+                        .as_ref()
+                        .map(|p| p.items.as_slice())
+                        .unwrap_or(&[]);
+                    let saved_states = compute_saved_states(&self.library, page_items);
                     let status_col = match self.status_tone {
                         StatusTone::Neutral => COL_TEXT_SECONDARY,
                         StatusTone::Info => COL_ACCENT_TEXT,
@@ -2928,7 +2981,7 @@ impl AppState {
                         &canvas,
                         &self.fonts,
                         d,
-                        &saved_ids,
+                        &saved_states,
                         self.active_download_id.as_deref(),
                         self.busy_download || self.busy_install,
                         self.progress_fraction,
@@ -3302,9 +3355,12 @@ impl AppState {
             1.0,
         );
 
-        // Thumbnail
-        if let Some(ref bmp) = self.preview_thumb {
-            canvas.draw_bitmap_rounded(bmp.hbitmap, l.preview_thumb, scale(8, d) as f32);
+        let cached=if let PreviewSource::Local(entry)=&self.preview {
+            let th=l.lib_row_h-scale(14,d);
+            entry.artwork().and_then(|path|self.thumb_cache.get(&format!("{}|{}x{}",path.display(),th*16/9,th)))
+        }else{None};
+        if let Some(bmp) = self.preview_thumb.as_ref().map(|b|b.hbitmap).or(cached) {
+            canvas.draw_bitmap_rounded(bmp, l.preview_thumb, scale(8, d) as f32);
             canvas.stroke_round_rect(l.preview_thumb, scale(8, d) as f32, COL_BORDER_ARGB, 1.0);
         } else {
             let ph_label = match &self.preview {
@@ -3314,7 +3370,7 @@ impl AppState {
             draw_placeholder_thumb(hdc, canvas, l.preview_thumb, d, ph_label, self.fonts.small);
         }
 
-        if self.has_preview_actions() {
+        if self.has_preview_actions() && !matches!(&self.preview,PreviewSource::Local(e) if e.artwork().is_none()) {
             let r=RECT {left:l.preview_thumb.left+scale(8,d),top:l.preview_thumb.bottom-scale(31,d),right:l.preview_thumb.left+scale(98,d),bottom:l.preview_thumb.bottom-scale(8,d)};
             canvas.fill_round_rect(r,5.,crate::theme::argb(225,15,16,17));
             draw_text(hdc,self.fonts.small,"▶  Preview",r,COL_TEXT_PRIMARY,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
@@ -3352,6 +3408,17 @@ impl AppState {
                 );
             }
             PreviewSource::Remote(meta) => {
+                let local_entry = self.preview_local_entry();
+                let (primary, has_folder) = match local_entry {
+                    Some(e) if e.is_from_cache => {
+                        (("Move to Folder", Some("SteamCMD Cache")), true)
+                    }
+                    Some(e) if e.playable() && e.main_file.is_some() => {
+                        (("Apply wallpaper", Some("In Local Files")), true)
+                    }
+                    Some(_) => (("Open folder", Some("In Local Files")), true),
+                    None => (("Open on Steam", None), false),
+                };
                 self.paint_preview_details(
                     hdc,
                     canvas,
@@ -3368,16 +3435,12 @@ impl AppState {
                     },
                     meta.tags.first().map(String::as_str),
                     &meta.description,
-                    if self.preview_local_folder().is_some() {
-                        ("Apply wallpaper", Some("In Local Files"))
-                    } else {
-                        ("Open on Steam", None)
-                    },
-                    self.preview_local_folder().is_some(),
+                    primary,
+                    has_folder,
                 );
             }
             PreviewSource::Local(entry) => {
-                let primary_lbl = if !entry.wallpaper_type.eq_ignore_ascii_case("video") {
+                let primary_lbl = if !entry.playable() {
                     "Open folder"
                 } else if entry.is_from_cache {
                     "Move to Folder"
@@ -3387,7 +3450,12 @@ impl AppState {
                 let status_pill = if entry.is_from_cache {
                     Some("SteamCMD Cache")
                 } else {
-                    Some("Downloaded")
+                    Some(if entry.loose { "Local file" } else { "Downloaded" })
+                };
+                let type_badge = match entry.wallpaper_type.to_ascii_lowercase().as_str() {
+                    "scene" => "SCENE · EXPERIMENTAL".to_string(),
+                    "web" => "WEB · EXPERIMENTAL".to_string(),
+                    _ => entry.wallpaper_type.to_ascii_uppercase(),
                 };
                 self.paint_preview_details(
                     hdc,
@@ -3397,10 +3465,14 @@ impl AppState {
                     info_r,
                     &entry.title,
                     &entry.item_id,
-                    &entry.wallpaper_type.to_ascii_uppercase(),
+                    &type_badge,
                     Some(format_bytes(entry.size_bytes)),
                     entry.tags.first().map(String::as_str),
-                    &entry.description,
+                    match entry.wallpaper_type.to_ascii_lowercase().as_str() {
+                        "web" => "Renders a silent loop from local HTML. Apply only projects you trust. Live interaction is unavailable.",
+                        "scene" => "Renders a silent loop from supported 2D layers. Some effects require Wallpaper Engine assets.",
+                        _ => &entry.description,
+                    },
                     (primary_lbl, status_pill),
                     true,
                 );
@@ -3682,7 +3754,7 @@ impl AppState {
             draw_text(
                 hdc,
                 self.fonts.body,
-                "No wallpapers downloaded yet.\nPaste a Steam Workshop link above and click Download Wallpaper.",
+                "Add media to the wallpapers folder and click Refresh.\nYou can also download a project from Workshop.",
                 lib_viewport,
                 COL_TEXT_MUTED,
                 DT_CENTER | DT_VCENTER | DT_WORDBREAK,
@@ -3789,15 +3861,15 @@ impl AppState {
                 right: row.left + scale(38, d) + thumb_w,
                 bottom: row.top + scale(7, d) + thumb_h,
             };
-            if let Some(ref path) = entry.preview_file {
+            if let Some(path) = entry.artwork() {
                 let key = format!("{}|{}x{}", path.display(), thumb_w, thumb_h);
                 if let Some(hbmp) = self.thumb_cache.get(&key) {
                     canvas.draw_bitmap_rounded(hbmp, t_rect, scale(6, d) as f32);
                 } else {
-                    draw_placeholder_thumb(hdc, canvas, t_rect, d, "…", self.fonts.micro);
+                    draw_placeholder_thumb(hdc, canvas, t_rect, d, if self.failed_art.contains(&key) {"Media"}else{"…"}, self.fonts.micro);
                 }
             } else {
-                draw_placeholder_thumb(hdc, canvas, t_rect, d, "No img", self.fonts.micro);
+                draw_placeholder_thumb(hdc, canvas, t_rect, d, &entry.wallpaper_type.to_uppercase(), self.fonts.micro);
             }
 
             let tx = t_rect.right + scale(12, d);
@@ -3816,9 +3888,14 @@ impl AppState {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
 
+            let type_text = match entry.wallpaper_type.to_ascii_lowercase().as_str() {
+                "scene" => "SCENE (EXP)".to_string(),
+                "web" => "WEB (EXP)".to_string(),
+                _ => entry.wallpaper_type.to_ascii_uppercase(),
+            };
             let mut meta_line = format!(
                 "{}  •  {}",
-                entry.wallpaper_type.to_ascii_uppercase(),
+                type_text,
                 format_bytes(entry.size_bytes)
             );
             if let Some(tag) = entry.tags.first() {
@@ -3844,7 +3921,7 @@ impl AppState {
                 },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-            let act_lbl = if !entry.wallpaper_type.eq_ignore_ascii_case("video") {
+            let act_lbl = if !entry.playable() {
                 "Files"
             } else if entry.is_from_cache {
                 "Move"
@@ -4515,4 +4592,164 @@ unsafe extern "system" fn cue(
         }
     }
     result
+}
+
+/// Maps saved (non-cache, non-loose) Workshop item IDs to whether the local entry is playable.
+/// Runs in O(library + page_items) instead of scanning the library once per page card.
+fn compute_saved_states(
+    library: &[WallpaperEntry],
+    page_items: &[crate::workshop_browse::BrowseItem],
+) -> HashMap<String, bool> {
+    let mut saved: HashMap<String, bool> = HashMap::with_capacity(library.len());
+    let mut idless: HashMap<(&str, u64), bool> = HashMap::new();
+    for entry in library {
+        if entry.loose || entry.is_from_cache {
+            continue;
+        }
+        let playable = entry.playable() && entry.main_file.is_some();
+        if !entry.item_id.is_empty() {
+            saved
+                .entry(entry.item_id.clone())
+                .and_modify(|p| *p |= playable)
+                .or_insert(playable);
+        } else if entry.size_bytes > 0 {
+            idless
+                .entry((entry.title.as_str(), entry.size_bytes))
+                .and_modify(|p| *p |= playable)
+                .or_insert(playable);
+        }
+    }
+    if !idless.is_empty() {
+        for item in page_items {
+            if item.file_size == 0 || saved.contains_key(&item.item_id) {
+                continue;
+            }
+            if let Some(&playable) = idless.get(&(item.title.as_str(), item.file_size)) {
+                saved.insert(item.item_id.clone(), playable);
+            }
+        }
+    }
+    saved
+}
+
+#[cfg(test)]
+mod saved_state_tests {
+    use super::*;
+    use crate::workshop_browse::BrowseItem;
+
+    fn entry(id: &str, title: &str, ty: &str, main: Option<&str>, size: u64, loose: bool, cache: bool) -> WallpaperEntry {
+        WallpaperEntry {
+            folder: PathBuf::from("dir"),
+            loose,
+            item_id: id.into(),
+            title: title.into(),
+            wallpaper_type: ty.into(),
+            main_file: main.map(PathBuf::from),
+            preview_file: None,
+            description: String::new(),
+            tags: vec![],
+            size_bytes: size,
+            is_from_cache: cache,
+        }
+    }
+
+    fn item(id: &str, title: &str, tag: &str, size: u64) -> BrowseItem {
+        BrowseItem {
+            item_id: id.into(),
+            title: title.into(),
+            preview_url: String::new(),
+            file_size: size,
+            tags: vec![tag.into()],
+            favorited: 0,
+            star_rating: 0,
+            author: String::new(),
+            views: 0,
+            votes: 0,
+            subscriptions: 0,
+            updated: 0,
+        }
+    }
+
+    #[test]
+    fn saved_states_match_local_playability_not_steam_tags() {
+        let lib = vec![
+            // Steam tags it "Video", but local project.json is Application -> Folder (false)
+            entry("101", "FakeVideo", "application", Some("a.html"), 500, false, false),
+            // Steam has no type tag ("ITEM"), but local project.json is Video with mp4 -> Apply (true)
+            entry("102", "RealVideo", "video", Some("b.mp4"), 800, false, false),
+            // Scene missing main_file -> Folder (false)
+            entry("103", "BrokenScene", "scene", None, 200, false, false),
+            // Loose file and cache entry must never appear saved
+            entry("104", "Cached", "video", Some("c.mp4"), 300, false, true),
+            entry("", "Loose", "gif", Some("d.gif"), 400, true, false),
+            // ID-less project matched by (title, size)
+            entry("", "NoId", "web", Some("index.html"), 900, false, false),
+        ];
+        let page = vec![
+            item("101", "FakeVideo", "Video", 500),
+            item("102", "RealVideo", "Other", 800),
+            item("103", "BrokenScene", "Scene", 200),
+            item("104", "Cached", "Video", 300),
+            item("105", "Loose", "Video", 400),
+            item("106", "NoId", "Web", 900),
+        ];
+        let map = compute_saved_states(&lib, &page);
+        assert_eq!(map.get("101"), Some(&false));
+        assert_eq!(map.get("102"), Some(&true));
+        assert_eq!(map.get("103"), Some(&false));
+        assert_eq!(map.get("104"), None);
+        assert_eq!(map.get("105"), None);
+        assert_eq!(map.get("106"), Some(&true));
+    }
+
+    #[test]
+    fn apply_error_formats_real_reason_and_fallback() {
+        let (status, log) = format_apply_error(Some("scene"), Some("Renderer failed: missing shaders/common.h"));
+        assert!(status.contains("Renderer failed: missing shaders/common.h"));
+        assert!(log.contains("missing shaders/common.h"));
+        let long = "x".repeat(300);
+        let (status_long, log_long) = format_apply_error(Some("web"), Some(&long));
+        assert!(status_long.chars().count() <= 190);
+        assert!(status_long.ends_with('…'));
+        assert!(log_long.contains(&long));
+        let (fallback, _) = format_apply_error(Some("scene"), None);
+        assert!(fallback.contains("Scene render failed"));
+    }
+}
+
+fn read_luma_import_error() -> Option<String> {
+    let root = crate::config::app_data_dir().parent()?.to_path_buf();
+    let raw = std::fs::read_to_string(root.join("pending.err")).ok()?;
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn format_apply_error(kind: Option<&str>, detail: Option<&str>) -> (String, String) {
+    if let Some(reason) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+        let prefix = "Import failed: ";
+        let full = format!("{prefix}{reason}");
+        let status = if full.chars().count() > 180 {
+            let mut s: String = full.chars().take(179).collect();
+            while s.ends_with(' ') {
+                s.pop();
+            }
+            s.push('…');
+            s
+        } else {
+            full.clone()
+        };
+        return (status, full);
+    }
+    let fallback = match kind {
+        Some("scene") => "Experimental Scene render failed. Check tools\\LumaRender.exe, tools\\ffmpeg.exe, and project assets. Previous loop unchanged.",
+        Some("web") => "Experimental Web render failed. Check tools\\LumaRender.exe, tools\\ffmpeg.exe, and HTML assets. Previous loop unchanged.",
+        _ => "Wallpaper could not be prepared. Check media format and tools\\ffmpeg.exe. Previous loop unchanged.",
+    };
+    (fallback.to_string(), fallback.to_string())
 }

@@ -1,6 +1,6 @@
 # Luma · Lightweight animated wallpapers for Windows 11
 
-Play a video or GIF behind your desktop icons. Find animated wallpapers on Steam Workshop, or bring your own. Luma is a free, open-source wallpaper engine written in Rust for Windows 11 x64.
+Play a video, GIF, or experimental Scene or Web wallpaper behind your desktop icons. Find animated wallpapers on Steam Workshop, or bring your own. Luma is a free, open-source wallpaper engine written in Rust for Windows 11 x64.
 
 **[Download Luma for Windows](https://github.com/Kite1219/Luma/releases/latest/download/Luma-win-x64.zip)** · [Release notes](https://github.com/Kite1219/Luma/releases/latest) · [Report an issue](https://github.com/Kite1219/Luma/issues)
 
@@ -16,7 +16,7 @@ Play a video or GIF behind your desktop icons. Find animated wallpapers on Steam
 2. **Use your own file** by right-clicking the moon in the Windows tray and choosing **Choose GIF or video**. Or open **Workshop and library…**, find a video, choose **Download**, then **Apply**.
 3. Close the Workshop to release its memory. Press **Win+D** to see your wallpaper. Use the tray menu to pause, change import options, enable **Start with Windows**, or exit.
 
-**Updating an existing installation?** Exit Luma from the tray and close Workshop first. Copy the three files from the extracted folder into the same locations in your existing installation. Keep your wallpapers, settings and SteamCMD folder.
+**Updating an existing installation?** Exit Luma from the tray and close Workshop first. Copy the files from the extracted folder into the same locations in your existing installation, including **tools/LumaRender.exe** and **tools/WebView2Loader.dll**, which are required for Scene and Web wallpapers. Keep your wallpapers, settings and SteamCMD folder.
 
 ## Find a wallpaper
 
@@ -30,7 +30,25 @@ Play a video or GIF behind your desktop icons. Find animated wallpapers on Steam
 
 ![Luma Library showing a downloaded video, preview, Apply wallpaper and folder controls](docs/collection.png)
 
-**Format support.** Luma plays video and GIF loops on the primary monitor. Wallpaper Engine scene, web and application projects need their own runtimes. Steam artwork is a creator-supplied preview and may differ from the downloaded video. Local video previews depend on Windows codec support.
+**Format support.** Luma plays video, GIF and image loops on the primary monitor, and can experimentally convert Scene and Web wallpapers. Application wallpapers are not supported for playback. Steam artwork is a creator-supplied preview and may differ from the downloaded wallpaper. Local video previews depend on Windows codec support.
+
+**Local files.** Put your own videos, GIFs or images in the **wallpapers** folder and refresh **Library**. Loose files and folders without Wallpaper Engine metadata appear alongside Workshop downloads. Deleting a loose file removes only that file.
+
+## Scene and Web wallpapers (experimental)
+
+Download a Scene or Web wallpaper from Workshop and choose **Apply**. The included **tools/LumaRender.exe** converts it into a silent loop before playback. The renderer and its browser processes close when conversion finishes, and the temporary Web browser profile is removed after normal completion or an error.
+
+- **Scene:** Supports many 2D scenes, including layered images, puppet animations, particles, text and custom shaders. Requires OpenGL 3.3 or later during conversion.
+- **Web:** Supports self-contained local HTML, CSS and JavaScript wallpapers. Requires the Microsoft Edge WebView2 Runtime, which is included with Windows 11. Web rendering is limited to the wallpaper's own local files; external websites and CDNs are blocked.
+
+These loops do **not** respond to the mouse or live audio, and clocks show the time captured during conversion. Some scenes omit unsupported layers or effects, especially when they need Wallpaper Engine's shared assets. Embedded video textures inside Scene packages, 3D perspective scenes, and scenes exceeding the 1 GiB GPU texture limit are unsupported.
+
+## Audio and display fitting
+
+- **Audio:** Videos are muted by default. To hear a video's sound, enable **Wallpaper audio** from the tray menu. Audio stops when playback is paused, the desktop is covered, Windows is locked, the screen turns off, or you switch wallpapers or exit. Reimport videos that were prepared with an earlier version to make their audio available.
+- **Fill (default):** Scales the wallpaper to cover the primary monitor and crops the edges.
+- **Fit:** Enable **Fit to screen and preserve next import** under the tray menu's **Import options** to show the entire image with black bars where needed. Uncheck it to return to Fill.
+- Both modes preserve the aspect ratio on portrait, landscape and ultrawide displays, adapt when the display changes, and remember your choice. Reimport an existing wallpaper after switching modes for the best result.
 
 ## Memory and performance
 
@@ -48,6 +66,8 @@ Luma keeps browsing and playback in separate Windows processes. The player decod
 [Raw sample](docs/playback.txt) · [Measurement script](tools/bench.py)
 
 One 15.08-second sample on a Windows 11 laptop playing a personal loop with Workshop closed. The running player used the same playback code as v3.2.0. Samples were taken every 200 ms. Results vary with media, resolution, hardware and power settings. These figures exclude GPU memory, filesystem cache and separate browsing, import and download processes. Opening Workshop or playing a video preview uses additional memory. No competing product was benchmarked.
+
+A later sample of the player before the v3.3.0 release, running as **Luma.exe --tray**, used **3.14 MiB private memory** and **13.25 MiB working set**. Converting Scene and Web wallpapers temporarily uses additional memory, often several hundred MiB.
 
 To repeat the measurement, install Python and psutil, close Workshop, leave the wallpaper visible and run `python tools/bench.py 15` in a small terminal from the repository root. A covered desktop may pause playback.
 
@@ -73,7 +93,9 @@ The [sign-in dialog](workshop/src/ui.rs), [SteamCMD input handling](workshop/src
 
 ## Imports and storage
 
-- **Quality.** The default import prepares the first 15 seconds at 24 fps. Smooth targets 30 fps. Eco uses half resolution at 15 fps. Choose 15, 30 or 60 seconds from **Import options**. Imports center-crop to your display, remove audio and use lossy JPEG compression.
+- **Quality.** The default import prepares the first 15 seconds at 24 fps. Smooth targets 30 fps. Eco uses half resolution at 15 fps. Choose 15, 30 or 60 seconds from **Import options**. Imports use your Fill or Fit setting and lossy JPEG compression.
+- **Formats.** The file picker accepts GIF, animated WebP, PNG, JPEG, BMP, MP4, M4V, MOV, MKV, WebM, AVI, WMV, FLV, TS, M2TS, MPG, MPEG and OGV. Codec support varies.
+- **Errors.** If an import fails, Luma and Workshop show the reason reported by the renderer or FFmpeg, such as a missing asset, an unsupported feature or a file that is too large. Your previous wallpaper remains unchanged.
 - **Storage.** The prepared personal loop is capped at 256 MiB. Replacing it can temporarily require another 256 MiB. Downloaded originals, SteamCMD and FFmpeg take additional space. Playback reuses the prepared loop.
 - **FFmpeg.** The first personal import uses PowerShell to fetch FFmpeg and verify the package and executable hashes. You can also supply a compatible executable at `tools/ffmpeg.exe`.
 
@@ -82,12 +104,21 @@ The [sign-in dialog](workshop/src/ui.rs), [SteamCMD input handling](workshop/src
 Use stable Rust for `x86_64-pc-windows-gnu` with MinGW and `windres` on PATH. From the repository root in PowerShell, run
 
 ```powershell
-cargo test --locked
-cargo test --locked --manifest-path workshop/Cargo.toml
+$env:RUSTUP_TOOLCHAIN="stable-x86_64-pc-windows-gnu"
+$env:RUSTFLAGS="-C link-self-contained=yes"
+cargo test --release --locked
+cargo test --release --locked --manifest-path workshop/Cargo.toml
+cargo test --release --locked --manifest-path renderer/Cargo.toml
 cargo build --release --locked
 cargo build --release --locked --manifest-path workshop/Cargo.toml
+cargo build --release --locked --manifest-path renderer/Cargo.toml
 Copy-Item target/release/Luma.exe .
 Copy-Item workshop/target/release/LumaWorkshop.exe tools/
+Copy-Item renderer/target/release/LumaRender.exe tools/
 ```
 
 Luma is independent of Valve and Wallpaper Engine. Workshop artwork belongs to its creators. The release includes only the original [Moonrise](tools/scene.py) wallpaper.
+
+When building for the GNU toolchain, copy the x64 **WebView2Loader.dll** from the **webview2-com-sys** dependency (under **renderer/target/release/build/webview2-com-sys/**) into **tools/**, next to **LumaRender.exe**.
+
+The Scene renderer includes a modified copy of [apolline-scene](https://github.com/Pisosenie/apolline-scene) 0.2.0 by Danil Zorin, available under MIT or Apache-2.0. See [its license files](renderer/vendor/apolline-scene/LICENSE-MIT).

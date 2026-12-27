@@ -12,3 +12,12 @@ wallpapers/
 __pycache__/
 .env
 *.zip
+AGENTS.md
+display.txt
+pending.*
+Mine.wav
+*.wav
+*.log
+web-profile/
+Luma-Public/
+evidence/

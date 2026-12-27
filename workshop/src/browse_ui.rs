@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
@@ -503,16 +503,23 @@ impl BrowseState {
             bottom: pg_y + pg_h,
         };
         l.go_btn = RECT {
-            left: l.next_btn.left - scale(52,dpi), right: l.next_btn.left - gap,
-            top:pg_y, bottom:pg_y+pg_h,
+            left: l.next_btn.left - scale(52, dpi),
+            right: l.next_btn.left - gap,
+            top: pg_y,
+            bottom: pg_y + pg_h,
         };
+        let pg_gap = scale(4, dpi);
         l.page_label = RECT {
-            left: l.go_btn.left - scale(62,dpi), right: l.go_btn.left,
-            top:pg_y, bottom:pg_y+pg_h,
+            left: l.go_btn.left - pg_gap - scale(68, dpi),
+            right: l.go_btn.left - pg_gap,
+            top: pg_y,
+            bottom: pg_y + pg_h,
         };
         l.page_field = RECT {
-            left: l.page_label.left - scale(54,dpi), right:l.page_label.left,
-            top:pg_y, bottom:pg_y+pg_h,
+            left: l.page_label.left - pg_gap - scale(54, dpi),
+            right: l.page_label.left - pg_gap,
+            top: pg_y,
+            bottom: pg_y + pg_h,
         };
         l.prev_btn = RECT {
             left: l.page_field.left - gap - scale(76, dpi),
@@ -593,7 +600,11 @@ impl BrowseState {
                         - l.search_box.left
                         - ex_pad * 2
                         - scale(22, dpi)
-                        - if wide { scale(70, dpi) } else { 0 })
+                        - if l.search_box.right - l.search_box.left > scale(650, dpi) {
+                            scale(70, dpi)
+                        } else {
+                            0
+                        })
                     .max(20),
                     edit_h,
                     1,
@@ -914,7 +925,7 @@ impl BrowseState {
         canvas: &GpCanvas,
         fonts: &FontSet,
         dpi: u32,
-        saved_ids: &HashSet<String>,
+        saved_states: &HashMap<String, bool>,
         active_download_id: Option<&str>,
         is_busy: bool,
         progress_fraction: f32,
@@ -1219,7 +1230,7 @@ impl BrowseState {
                             | BrowseHit::CardDetails(i)
                             if i == idx
                     );
-                    let is_saved = saved_ids.contains(&item.item_id);
+                    let saved_playable = saved_states.get(&item.item_id).copied();
                     let is_this_downloading = active_download_id == Some(item.item_id.as_str());
 
                     let px = |v| scale(v, dpi);
@@ -1232,7 +1243,8 @@ impl BrowseState {
                         canvas.stroke_round_rect(thumb, px(8) as f32, COL_BORDER_FOCUS_ARGB, 1.5);
                     }
                     let type_label = item.wallpaper_type();
-                    let video = type_label == "VIDEO";
+                    let experimental = matches!(type_label, "SCENE" | "WEB");
+                    let playable = matches!(type_label, "VIDEO" | "SCENE" | "WEB");
                     let chip = |text: &str, left: i32, top: i32, bg: u32, fg: COLORREF| {
                         let width = measure_text_width(hdc, fonts.micro, text) + px(14);
                         let badge_r = RECT {
@@ -1251,18 +1263,40 @@ impl BrowseState {
                             DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
                         );
                     };
+                    let res_badge = item.resolution_badge();
+                    let res_w = res_badge
+                        .map(|res| measure_text_width(hdc, fonts.micro, res) + px(14))
+                        .unwrap_or(0);
+                    let avail_left_w = (thumb.right - thumb.left - px(22) - res_w).max(0);
+                    let exp_chip = match type_label {
+                        "SCENE" => "SCENE · EXP",
+                        "WEB" => "WEB · EXP",
+                        other => other,
+                    };
+                    let display_type = if experimental
+                        && measure_text_width(hdc, fonts.micro, exp_chip) + px(14) <= avail_left_w
+                    {
+                        exp_chip
+                    } else {
+                        type_label
+                    };
                     chip(
-                        type_label,
+                        display_type,
                         thumb.left + px(9),
                         thumb.top + px(9),
                         argb(207, 15, 16, 17),
-                        if video { COL_TEXT_WHITE } else { COL_WARNING },
+                        if experimental {
+                            rgb(245, 210, 140)
+                        } else if playable {
+                            COL_TEXT_WHITE
+                        } else {
+                            COL_WARNING
+                        },
                     );
                     if self.hovered == BrowseHit::CardDetails(idx) {
                         chip("▶  Preview",thumb.left+px(9),thumb.bottom-px(32),argb(230,15,16,17),COL_TEXT_WHITE);
                     }
-                    if let Some(res) = item.resolution_badge() {
-                        let res_w = measure_text_width(hdc, fonts.micro, res) + px(14);
+                    if let Some(res) = res_badge {
                         chip(
                             res,
                             (thumb.right - px(9) - res_w).max(thumb.left + px(8)),
@@ -1411,9 +1445,9 @@ impl BrowseState {
                     let dl_pressed = self.pressed == BrowseHit::CardDownload(idx);
                     let (label, color, bg, border) = if is_this_downloading {
                         ("Saving…", COL_WARNING, COL_WARNING_BG_ARGB, COL_WARNING_ARGB)
-                    } else if is_saved {
+                    } else if let Some(local_playable) = saved_playable {
                         (
-                            if video { "Apply" } else { "Folder" },
+                            if local_playable { "Apply" } else { "Folder" },
                             COL_SUCCESS,
                             if dl_pressed {
                                 argb(255, 25, 44, 39)
@@ -1430,7 +1464,7 @@ impl BrowseState {
                         )
                     } else {
                         (
-                            if video { "Download" } else { "Save files" },
+                            if playable { "Download" } else { "Save files" },
                             COL_TEXT_PRIMARY,
                             if dl_pressed {
                                 COL_ACCENT_SOFT_ARGB
@@ -1556,7 +1590,11 @@ impl BrowseState {
                         .page_data
                         .as_ref()
                         .and_then(|p| p.items.get(i))
-                        .map(|v| v.title.clone())
+                        .map(|v| match v.wallpaper_type() {
+                            "SCENE" => format!("{}  ·  Experimental Scene (silent 2D loop)", v.title),
+                            "WEB" => format!("{}  ·  Experimental Web (silent HTML loop)", v.title),
+                            _ => v.title.clone(),
+                        })
                         .unwrap_or_default(),
                     _ => status_text.to_owned(),
                 }
@@ -1614,7 +1652,7 @@ impl BrowseState {
             &format!("/ {tot_p}"),
             page_label,
             COL_TEXT_SECONDARY,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
         draw_sec_btn(
             hdc,
@@ -1924,11 +1962,17 @@ mod responsive_tests {
     #[test]
     fn actions_remain_on_screen() {
         for dpi in [96, 120, 144, 192] {
-            for width in [704, 744, 790, 920, 955, 1059, 1060, 1224, 1536, 1920, 2560] {
+            for width in [704, 744, 790, 920, 955, 1059, 1060, 1224, 1536, 1920, 2560, 3440] {
                 let mut state = BrowseState::new(null_mut(), null_mut());
                 let w = scale(width, dpi);
                 state.recompute_layout(w, scale(750, dpi), scale(66, dpi), dpi, false);
                 let l = &state.layout;
+                assert!(
+                    l.page_label.right - l.page_label.left >= scale(68, dpi),
+                    "page_label too tight at {width} {dpi}"
+                );
+                assert!(l.page_field.right < l.page_label.left);
+                assert!(l.page_label.right < l.go_btn.left);
                 if width >= 920 {assert!(l.rail>0 && l.cols >= 3); }
                 if width >= 1060 { assert!(l.cols >= 4); }
                 let controls = [
@@ -1971,7 +2015,25 @@ mod responsive_tests {
                 if width == 1536 {
                     assert_eq!(l.cols, 4);
                 }
+                if width == 3440 {
+                    assert_eq!(l.cols, 6);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn portrait_layout_stays_on_screen() {
+        for dpi in [96, 120, 144, 192] {
+            let mut state = BrowseState::new(null_mut(), null_mut());
+            let w = scale(720, dpi);
+            let h = scale(1280, dpi);
+            state.recompute_layout(w, h, scale(66, dpi), dpi, false);
+            let l = &state.layout;
+            assert_eq!(l.rail, 0);
+            assert_eq!(l.cols, 2);
+            assert!(l.grid_viewport.bottom > l.grid_viewport.top);
+            assert!(l.page_label.right < l.go_btn.left && l.go_btn.right <= w);
         }
     }
 }

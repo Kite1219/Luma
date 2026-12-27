@@ -353,6 +353,7 @@ impl BrowseItem {
             match t.as_str() {
                 "3840 x 2160" => return Some("4K"),
                 "2560 x 1440" => return Some("1440p"),
+                "1920 x 1200" => return Some("1200p"),
                 "1920 x 1080" => return Some("1080p"),
                 "Ultrawide 3440 x 1440" => return Some("UW"),
                 "Dual 3840 x 1080" => return Some("Dual"),
@@ -646,5 +647,30 @@ mod tests {
         assert!(url.contains("requiredtags%5B%5D=3840+x+2160"));
         assert!(url.contains("requiredtags%5B%5D=Anime"));
         assert!(url.contains("requiredtags%5B%5D=Everyone"));
+    }
+
+    #[test]
+    fn resolution_badge_covers_all_supported_tags() {
+        let mk = |tag: &str| BrowseItem {
+            item_id: "1".into(),
+            title: "t".into(),
+            preview_url: String::new(),
+            file_size: 0,
+            tags: vec![tag.into()],
+            favorited: 0,
+            star_rating: 0,
+            author: String::new(),
+            views: 0,
+            votes: 0,
+            subscriptions: 0,
+            updated: 0,
+        };
+        assert_eq!(mk("3840 x 2160").resolution_badge(), Some("4K"));
+        assert_eq!(mk("2560 x 1440").resolution_badge(), Some("1440p"));
+        assert_eq!(mk("1920 x 1200").resolution_badge(), Some("1200p"));
+        assert_eq!(mk("1920 x 1080").resolution_badge(), Some("1080p"));
+        assert_eq!(mk("Ultrawide 3440 x 1440").resolution_badge(), Some("UW"));
+        assert_eq!(mk("Dual 3840 x 1080").resolution_badge(), Some("Dual"));
+        assert_eq!(mk("Other").resolution_badge(), None);
     }
 }

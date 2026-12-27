@@ -1,11 +1,11 @@
 [package]
 name = "LumaWorkshop"
-version = "3.2.0"
+version = "3.3.0"
 edition = "2021"
 description = "Ultra-lightweight native Win32 Wallpaper Engine Workshop downloader in pure Rust"
 
 [dependencies]
-windows = { version = "0.62.2", features = ["Win32_Media_MediaFoundation"] }
+windows = { version = "0.62.2", features = ["Win32_Media_MediaFoundation","Win32_UI_Shell","Win32_System_Com","Win32_Graphics_Gdi"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-sys = { version = "0.59", features = [

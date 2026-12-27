@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct WallpaperEntry {
     pub folder: PathBuf,
+    pub loose: bool,
     pub item_id: String,
     pub title: String,
     pub wallpaper_type: String,
@@ -32,31 +33,129 @@ struct ProjectJson {
 /// media files, or numeric Workshop ID folders).
 pub fn scan_directory(root: &Path, is_from_cache: bool) -> Vec<WallpaperEntry> {
     let mut entries = Vec::new();
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return entries;
-    };
-
-    for item in rd.flatten() {
-        let path = item.path();
-        if !path.is_dir() {
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
-        }
-        let dir_name = item.file_name().to_string_lossy().to_string();
-        if dir_name.starts_with('.') {
-            continue;
-        }
-        if let Some(entry) = inspect_wallpaper_folder(&path, is_from_cache) {
-            entries.push(entry);
+        };
+        for item in rd.flatten() {
+            let path = item.path();
+            let Ok(meta) = item.metadata() else { continue };
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0
+                || item.file_name().to_string_lossy().starts_with('.')
+            {
+                continue;
+            }
+            if meta.is_dir() {
+                if is_from_cache
+                    || path.join("project.json").is_file()
+                    || path.join(".luma-id").is_file()
+                {
+                    if let Some(entry) = inspect_wallpaper_folder(&path, is_from_cache) {
+                        entries.push(entry);
+                    }
+                } else {
+                    todo.push(path);
+                }
+            } else if !is_from_cache && meta.is_file() {
+                let Some(kind) = kind(&path) else { continue };
+                let title = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let preview_file = if kind == "gif" || kind == "image" {
+                    Some(path.clone())
+                } else {
+                    None
+                };
+                entries.push(WallpaperEntry {
+                    folder: dir.clone(),
+                    loose: true,
+                    item_id: String::new(),
+                    title,
+                    wallpaper_type: kind.into(),
+                    main_file: Some(path),
+                    preview_file,
+                    description: "Local file".into(),
+                    tags: vec![],
+                    size_bytes: meta.len(),
+                    is_from_cache: false,
+                });
+            }
         }
     }
-
-    entries.sort_by(|a, b| b.modified_key().cmp(&a.modified_key()));
+    entries.sort_by_cached_key(|e| (std::cmp::Reverse(e.modified_key()), e.key().to_path_buf()));
     entries
 }
 
+fn kind(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" | "mov" | "webm" | "avi" | "mkv" | "wmv" | "flv" | "mpg" | "mpeg" | "ts"
+        | "m2ts" | "ogv" => Some("video"),
+        "gif" => Some("gif"),
+        "jpg" | "jpeg" | "bmp" | "png" | "webp" => Some("image"),
+        "html" | "htm" => Some("web"),
+        "pkg" => Some("scene"),
+        "json"
+            if path
+                .file_name()?
+                .to_str()?
+                .eq_ignore_ascii_case("scene.json") =>
+        {
+            Some("scene")
+        }
+        _ => None,
+    }
+}
 impl WallpaperEntry {
+    pub fn key(&self) -> &Path {
+        if self.loose {
+            self.main_file.as_deref().unwrap_or(&self.folder)
+        } else {
+            &self.folder
+        }
+    }
+    pub fn delete(&self) -> std::io::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        if self.loose {
+            let target = self.main_file.as_deref().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "Missing loose media path")
+            })?;
+            let meta = std::fs::symlink_metadata(target)?;
+            if meta.file_attributes() & 0x400 != 0 || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Refusing to delete non-regular file or link",
+                ));
+            }
+            std::fs::remove_file(target)
+        } else {
+            let meta = std::fs::symlink_metadata(&self.folder)?;
+            if meta.file_attributes() & 0x400 != 0 || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Refusing to delete non-directory or link",
+                ));
+            }
+            std::fs::remove_dir_all(&self.folder)
+        }
+    }
+    pub fn artwork(&self) -> Option<&PathBuf> {
+        self.preview_file.as_ref().or_else(|| {
+            self.main_file
+                .as_ref()
+                .filter(|p| matches!(kind(p), Some("image" | "gif" | "video")))
+        })
+    }
+    pub fn playable(&self) -> bool {
+        !self.wallpaper_type.eq_ignore_ascii_case("application")
+            && self.main_file.as_deref().and_then(kind).is_some()
+    }
     pub fn matches_item(&self, id: &str, title: &str, bytes: u64) -> bool {
-        !self.is_from_cache
+        !self.loose
+            && !self.is_from_cache
             && if self.item_id.is_empty() {
                 bytes > 0 && self.size_bytes == bytes && self.title == title
             } else {
@@ -64,7 +163,7 @@ impl WallpaperEntry {
             }
     }
     fn modified_key(&self) -> u64 {
-        std::fs::metadata(&self.folder)
+        std::fs::metadata(self.key())
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -82,7 +181,8 @@ pub fn inspect_wallpaper_folder(folder: &Path, is_from_cache: bool) -> Option<Wa
 
     let mut item_id = std::fs::read_to_string(folder.join(".luma-id"))
         .ok()
-        .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
         .or_else(|| extract_id_from_folder_name(&folder_name))
         .unwrap_or_default();
     let mut title = folder_name.clone();
@@ -134,7 +234,7 @@ pub fn inspect_wallpaper_folder(folder: &Path, is_from_cache: bool) -> Option<Wa
                 }
                 if let Some(wid) = proj.workshopid {
                     let s = match wid {
-                        serde_json::Value::String(v) => v,
+                        serde_json::Value::String(v) => v.trim().to_string(),
                         serde_json::Value::Number(n) => n.to_string(),
                         _ => String::new(),
                     };
@@ -152,15 +252,22 @@ pub fn inspect_wallpaper_folder(folder: &Path, is_from_cache: bool) -> Option<Wa
     }
 
     if preview_file.is_none() {
+        let folder_canon = folder.canonicalize().ok();
         for cand in [
             "preview.jpg",
             "preview.jpeg",
             "preview.png",
             "preview.gif",
             "preview.bmp",
+            "preview.webp",
         ] {
             let p = folder.join(cand);
-            if p.is_file() {
+            if p.is_file()
+                && p.canonicalize()
+                    .ok()
+                    .zip(folder_canon.as_ref())
+                    .is_some_and(|(f, r)| f.starts_with(r))
+            {
                 preview_file = Some(p);
                 break;
             }
@@ -168,31 +275,33 @@ pub fn inspect_wallpaper_folder(folder: &Path, is_from_cache: bool) -> Option<Wa
     }
 
     if main_file.is_none() {
-        if let Ok(rd) = std::fs::read_dir(folder) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    let ext_l = ext.to_ascii_lowercase();
-                    if matches!(
-                        ext_l.as_str(),
-                        "mp4" | "webm" | "mkv" | "mov" | "html" | "pkg"
-                    ) {
-                        main_file = Some(p);
-                        if wallpaper_type.is_empty() {
-                            wallpaper_type = match ext_l.as_str() {
-                                "mp4" | "webm" | "mkv" | "mov" => "video".into(),
-                                "html" => "web".into(),
-                                "pkg" => "scene".into(),
-                                _ => String::new(),
-                            };
-                        }
-                        break;
-                    }
-                }
-            }
+        let mut files: Vec<_> = std::fs::read_dir(folder)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && Some(p) != preview_file.as_ref()
+                    && kind(p).is_some()
+                    && p.canonicalize()
+                        .ok()
+                        .zip(folder.canonicalize().ok())
+                        .is_some_and(|(file, root)| file.starts_with(root))
+            })
+            .collect();
+        files.sort();
+        let ty = wallpaper_type.to_ascii_lowercase();
+        main_file = files.into_iter().find(|p| match kind(p) {
+            Some(t) if ty.is_empty() || ty == t => true,
+            Some("gif" | "image") => ty == "video",
+            _ => false,
+        });
+    }
+    if wallpaper_type.is_empty() {
+        if let Some(t) = main_file.as_deref().and_then(kind) {
+            wallpaper_type = t.into();
         }
     }
-
     // Ignore orphan SteamCMD cache folders that only hold leftover metadata with no media file
     if is_from_cache && main_file.is_none() {
         return None;
@@ -206,6 +315,7 @@ pub fn inspect_wallpaper_folder(folder: &Path, is_from_cache: bool) -> Option<Wa
 
     Some(WallpaperEntry {
         folder: folder.to_path_buf(),
+        loose: false,
         item_id,
         title,
         wallpaper_type,
@@ -241,6 +351,10 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     for entry in rd.flatten() {
         let p = entry.path();
         if let Ok(meta) = entry.metadata() {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                continue;
+            }
             if meta.is_file() {
                 total = total.saturating_add(meta.len());
             } else if meta.is_dir() {
@@ -280,7 +394,7 @@ pub fn read_project_workshop_id(folder: &Path) -> Option<String> {
     let proj = serde_json::from_str::<ProjectJson>(trimmed).ok()?;
     let wid = proj.workshopid?;
     let s = match wid {
-        serde_json::Value::String(v) => v,
+        serde_json::Value::String(v) => v.trim().to_string(),
         serde_json::Value::Number(n) => n.to_string(),
         _ => return None,
     };
@@ -515,11 +629,7 @@ mod tests {
         sel.toggle(3, 4); // d (anchor)
 
         // Delete "b" and reorder "d" to index 0
-        let new = vec![
-            PathBuf::from("d"),
-            PathBuf::from("a"),
-            PathBuf::from("c"),
-        ];
+        let new = vec![PathBuf::from("d"), PathBuf::from("a"), PathBuf::from("c")];
         sel.retain_by_paths(&old, &new);
         assert_eq!(sel.indices(), vec![0]);
         assert_eq!(sel.anchor, Some(0));
@@ -531,5 +641,261 @@ mod tests {
         assert!(!sel.toggle(5, 3));
         sel.select_range(5, 3, Some(0), false);
         assert!(sel.is_empty());
+    }
+}
+
+#[test]
+fn external_entries_are_independent_and_projects_are_not_duplicated() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "luma-external-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(root.join("123/album")).unwrap();
+    fs::create_dir_all(root.join("project")).unwrap();
+    fs::create_dir_all(root.join("site")).unwrap();
+    for name in [
+        "a.GIF",
+        "b.WEBM",
+        "c.png",
+        "123/album/d.MP4",
+        "project/scene.pkg",
+        "project/preview.gif",
+        "site/index.html",
+        "ignored.exe",
+    ] {
+        fs::write(root.join(name), b"fixture").unwrap();
+    }
+    fs::write(
+        root.join("project/project.json"),
+        r#"{"type":"scene","file":"scene.json"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("site/project.json"),
+        r#"{"type":"web","file":"index.html"}"#,
+    )
+    .unwrap();
+    let list = scan_directory(&root, false);
+    assert_eq!(list.len(), 6);
+    assert!(list.iter().all(WallpaperEntry::playable));
+    let keys: BTreeSet<_> = list.iter().map(WallpaperEntry::key).collect();
+    assert_eq!(keys.len(), 6);
+    list.iter()
+        .find(|e| e.title == "a")
+        .unwrap()
+        .delete()
+        .unwrap();
+    assert!(root.join("b.WEBM").is_file() && root.join("project/preview.gif").is_file());
+    assert_eq!(scan_directory(&root, false).len(), 5);
+    // Only remove this test's private fixture tree.
+    assert!(
+        root.starts_with(std::env::temp_dir())
+            && root
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("luma-external-")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+mod external_and_safety_tests {
+    use super::*;
+    use std::fs;
+
+    fn unique_scratch_dir(label: &str) -> PathBuf {
+        let base = std::env::var_os("LUMA_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!(
+            "luma-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn external_formats_unicode_nested_and_accurate_sizes() {
+        let root = unique_scratch_dir("formats");
+        fs::create_dir_all(root.join("Azure")).unwrap();
+        fs::create_dir_all(root.join("日本語フォルダ/sub")).unwrap();
+        fs::create_dir_all(root.join("ws_project/nested")).unwrap();
+        fs::create_dir_all(root.join("webp_proj")).unwrap();
+
+        let files: &[(&str, &[u8])] = &[
+            ("Azure/Azure-Knight.gif", &[1u8; 100]),
+            ("Azure/Neighbor.mp4", &[2u8; 250]),
+            ("clip.mkv", &[3u8; 30]),
+            ("clip2.mov", &[4u8; 40]),
+            ("clip3.avi", &[5u8; 50]),
+            ("clip4.m4v", &[6u8; 60]),
+            ("日本語フォルダ/sub/ロキシー.webp", &[7u8; 70]),
+            ("ws_project/video.mp4", &[8u8; 500]),
+            ("ws_project/nested/extra.gif", &[9u8; 200]),
+            ("ws_project/preview.png", &[10u8; 50]),
+            ("webp_proj/scene.pkg", &[11u8; 300]),
+            ("webp_proj/preview.webp", &[12u8; 80]),
+            ("readme.txt", b"ignored"),
+        ];
+        for (rel, data) in files {
+            fs::write(root.join(rel), data).unwrap();
+        }
+        let ws_pj = br#"{"title":"WS","type":"video","file":"video.mp4","workshopid":" 12345678 "}"#;
+        fs::write(root.join("ws_project/project.json"), ws_pj).unwrap();
+        let webp_pj = br#"{"title":"SceneWithWebp","type":"scene","file":"scene.pkg"}"#;
+        fs::write(root.join("webp_proj/project.json"), webp_pj).unwrap();
+
+        let entries = scan_directory(&root, false);
+        assert_eq!(entries.len(), 9, "nested project media must not duplicate");
+
+        let azure = entries.iter().find(|e| e.title == "Azure-Knight").unwrap();
+        assert!(azure.loose);
+        assert_eq!(azure.size_bytes, 100);
+        assert_eq!(azure.wallpaper_type, "gif");
+
+        let roxy = entries.iter().find(|e| e.title == "ロキシー").unwrap();
+        assert!(roxy.loose);
+        assert_eq!(roxy.size_bytes, 70);
+        assert_eq!(roxy.wallpaper_type, "image");
+
+        let ws = entries.iter().find(|e| e.title == "WS").unwrap();
+        assert!(!ws.loose);
+        assert_eq!(ws.item_id, "12345678");
+        assert_eq!(ws.size_bytes, 500 + 200 + 50 + ws_pj.len() as u64);
+
+        let webp_scene = entries
+            .iter()
+            .find(|e| e.title == "SceneWithWebp")
+            .unwrap();
+        assert_eq!(webp_scene.wallpaper_type, "scene");
+        assert_eq!(
+            webp_scene.preview_file.as_deref(),
+            Some(root.join("webp_proj/preview.webp").as_path())
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn single_and_bulk_delete_never_remove_neighbors() {
+        let root = unique_scratch_dir("delete-safety");
+        fs::create_dir_all(root.join("Azure")).unwrap();
+        fs::create_dir_all(root.join("Solo")).unwrap();
+        fs::create_dir_all(root.join("Project (55555)")).unwrap();
+        fs::write(root.join("Azure/Azure-Knight.gif"), b"knight").unwrap();
+        fs::write(root.join("Azure/KeepMe.mp4"), b"neighbor").unwrap();
+        fs::write(root.join("Solo/only.gif"), b"solo").unwrap();
+        fs::write(root.join("Project (55555)/video.mp4"), b"vid").unwrap();
+        fs::write(root.join("Project (55555)/project.json"), b"{}").unwrap();
+        fs::write(root.join("Project (55555)/.luma-id"), b"55555\r\n").unwrap();
+
+        let entries = scan_directory(&root, false);
+        assert_eq!(entries.len(), 4);
+        let proj = entries.iter().find(|e| e.folder.ends_with("Project (55555)")).unwrap();
+        assert_eq!(proj.item_id, "55555");
+
+        // Single delete of one loose file in a multi-file subfolder leaves neighbor untouched.
+        entries
+            .iter()
+            .find(|e| e.title == "Azure-Knight")
+            .unwrap()
+            .delete()
+            .unwrap();
+        assert!(!root.join("Azure/Azure-Knight.gif").exists());
+        assert!(root.join("Azure/KeepMe.mp4").is_file());
+
+        // Bulk delete of a loose solo file + a project folder still leaves Azure/KeepMe.mp4 intact.
+        for e in entries
+            .iter()
+            .filter(|e| e.title == "only" || e.item_id == "55555")
+        {
+            e.delete().unwrap();
+        }
+        assert!(!root.join("Solo/only.gif").exists());
+        assert!(root.join("Solo").is_dir());
+        assert!(!root.join("Project (55555)").exists());
+        assert!(root.join("Azure/KeepMe.mp4").is_file());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn empty_luma_id_falls_back_to_folder_name_and_scene_web_flags() {
+        let root = unique_scratch_dir("luma-id");
+        let dir = root.join("Cool (987654321)");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".luma-id"), b"  \r\n").unwrap();
+        fs::write(dir.join("scene.pkg"), b"pkg").unwrap();
+        fs::write(
+            dir.join("project.json"),
+            br#"{"title":"Cool","type":"scene","file":"scene.pkg"}"#,
+        )
+        .unwrap();
+        let entry = inspect_wallpaper_folder(&dir, false).unwrap();
+        assert_eq!(entry.item_id, "987654321");
+        assert!(entry.playable());
+        assert_eq!(entry.wallpaper_type, "scene");
+
+        let app_dir = root.join("App (123456)");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(app_dir.join("app.html"), b"<html></html>").unwrap();
+        fs::write(
+            app_dir.join("project.json"),
+            br#"{"title":"MyApp","type":"application","file":"app.html"}"#,
+        )
+        .unwrap();
+        let app_entry = inspect_wallpaper_folder(&app_dir, false).unwrap();
+        assert!(!app_entry.playable());
+        assert_eq!(app_entry.wallpaper_type, "application");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn real_wallpapers_readonly_check() {
+        let Some(path) = std::env::var_os("LUMA_REAL_WALLPAPERS") else {
+            return;
+        };
+        let entries = scan_directory(Path::new(&path), false);
+        let titles: Vec<String> = entries.iter().map(|e| e.title.clone()).collect();
+        eprintln!("REAL_SCAN({}): {:?}", entries.len(), titles);
+        for e in &entries {
+            eprintln!(
+                "  loose={} id={:?} type={} playable={} size={} key={} preview={:?}",
+                e.loose,
+                e.item_id,
+                e.wallpaper_type,
+                e.playable(),
+                e.size_bytes,
+                e.key().display(),
+                e.preview_file.as_deref()
+            );
+        }
+        assert_eq!(entries.len(), 5, "expected 5 unique entries: {titles:?}");
+        let keys: BTreeSet<_> = entries.iter().map(WallpaperEntry::key).collect();
+        assert_eq!(keys.len(), 5);
+        for needle in [
+            "Azure-Knight",
+            "Burnout",
+            "Cozy Campfire",
+            "Post Apocalyptic Nature Scene",
+            "Roxy Migurdia",
+        ] {
+            assert!(
+                entries.iter().any(|e| e.title.contains(needle)),
+                "missing {needle} in {titles:?}"
+            );
+        }
     }
 }

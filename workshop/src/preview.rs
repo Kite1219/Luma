@@ -1,11 +1,11 @@
 use crate::{
-    image_util::{com_release, sh_create_mem_stream},
+    image_util::{com_release, library_thumbnail, sh_create_mem_stream},
     library::WallpaperEntry,
-    theme::to_wide,
+    theme::{scale, to_wide},
 };
 use std::{
     ffi::c_void,
-    path::Path,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
@@ -16,7 +16,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Gdi::*, GdiPlus::*},
     System::LibraryLoader::GetModuleHandleW,
-    UI::WindowsAndMessaging::*,
+    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
 
 const LIMIT: usize = 8 * 1024 * 1024;
@@ -97,6 +97,26 @@ impl Picture {
             com_release(stream);
             return None;
         }
+        Self::from_bitmap(bitmap, stream)
+    }
+    unsafe fn local(path: &Path) -> Option<Self> {
+        let mut bitmap = null_mut();
+        if GdipCreateBitmapFromFile(to_wide(&path.to_string_lossy()).as_ptr(), &mut bitmap) != 0
+            || bitmap.is_null()
+        {
+            return None;
+        }
+        Self::from_bitmap(bitmap, null_mut())
+    }
+    unsafe fn local_shell(path: &Path, w: i32, h: i32) -> Option<Self> {
+        let owned = library_thumbnail(path, w.max(160), h.max(90), 0xff101113)?;
+        let mut gp = null_mut();
+        if GdipCreateBitmapFromHBITMAP(owned.hbitmap, null_mut(), &mut gp) != 0 || gp.is_null() {
+            return None;
+        }
+        Self::from_bitmap(gp, null_mut())
+    }
+    unsafe fn from_bitmap(bitmap: *mut GpBitmap, stream: *mut c_void) -> Option<Self> {
         let mut p = Self {
             buffer: None,
             stream,
@@ -191,14 +211,20 @@ unsafe fn movie(hwnd: HWND, path: &Path) -> Option<Video> {
     v.0.Play().ok()?;
     Some(v)
 }
+enum LoadResult {
+    Bytes(Vec<u8>),
+    LocalFile(PathBuf),
+    None,
+}
 enum Media {
-    Loading(Receiver<Option<Vec<u8>>>),
+    Loading(Receiver<LoadResult>),
     Still(Picture),
     Local(Video),
-    Failed,
+    Failed(&'static str),
 }
 struct Popup {
     title: String,
+    kind_hint: Option<String>,
     media: Media,
 }
 impl Popup {
@@ -211,23 +237,52 @@ impl Popup {
     unsafe fn tick(&mut self, hwnd: HWND) {
         match &mut self.media {
             Media::Loading(rx) => {
-                let bytes = match rx.try_recv() {
+                let loaded = match rx.try_recv() {
                     Err(TryRecvError::Empty) => return,
-                    Result::Ok(Some(b)) => b,
-                    _ => vec![],
+                    Result::Ok(res) => res,
+                    Err(_) => LoadResult::None,
                 };
                 KillTimer(hwnd, 1);
-                if let Some(p) = Picture::decode(&bytes) {
+                let picture = match loaded {
+                    LoadResult::Bytes(bytes) => Picture::decode(&bytes),
+                    LoadResult::LocalFile(path) => Picture::local(&path).or_else(|| {
+                        let mut cr = std::mem::zeroed::<RECT>();
+                        GetClientRect(hwnd, &mut cr);
+                        Picture::local_shell(&path, cr.right, cr.bottom)
+                    }),
+                    LoadResult::None => None,
+                };
+                if let Some(p) = picture {
+                    let prefix = match self.kind_hint.as_deref() {
+                        Some("scene") => "Scene preview",
+                        Some("web") => "Web preview",
+                        _ => "",
+                    };
                     if p.delays.is_empty() {
-                        self.caption(hwnd, "Still preview only");
+                        let label = if prefix.is_empty() {
+                            "Still preview only".to_string()
+                        } else {
+                            format!("{prefix} (still)")
+                        };
+                        self.caption(hwnd, &label);
                     } else {
-                        self.caption(hwnd, "Animated preview");
+                        let label = if prefix.is_empty() {
+                            "Animated preview".to_string()
+                        } else {
+                            format!("{prefix} (animated)")
+                        };
+                        self.caption(hwnd, &label);
                         SetTimer(hwnd, 1, p.delays[0], None);
                     }
                     self.media = Media::Still(p);
                 } else {
+                    let msg = match self.kind_hint.as_deref() {
+                        Some("scene") => "No preview image available for this Scene project",
+                        Some("web") => "No preview image available for this Web project",
+                        _ => "No playable preview available",
+                    };
                     self.caption(hwnd, "Preview unavailable");
-                    self.media = Media::Failed;
+                    self.media = Media::Failed(msg);
                 }
                 InvalidateRect(hwnd, null(), 1);
             }
@@ -274,16 +329,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             match &mut (*ptr).media {
                 Media::Still(p) => p.paint(dc, rect),
                 Media::Local(v) => {
-                    let _ = v.0.UpdateVideo();
+                    if v.0.UpdateVideo().is_err() {
+                        FillRect(dc, &rect, GetStockObject(BLACK_BRUSH) as _);
+                    }
                 }
                 other => {
                     FillRect(dc, &rect, GetStockObject(BLACK_BRUSH) as _);
                     SetBkMode(dc, TRANSPARENT as _);
                     SetTextColor(dc, 0xeeeeee);
-                    let label = to_wide(if matches!(other, Media::Failed) {
-                        "No playable preview available"
-                    } else {
-                        "Loading preview…"
+                    let label = to_wide(match other {
+                        Media::Failed(msg) => msg,
+                        _ => "Loading preview…",
                     });
                     DrawTextW(
                         dc,
@@ -307,12 +363,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
-pub unsafe fn open(owner: HWND, title: &str, preview_url: &str, local: Option<&WallpaperEntry>) {
+pub unsafe fn close(owner: HWND) {
     let class = to_wide("LumaPreview");
     let old = FindWindowW(class.as_ptr(), null());
     if !old.is_null() && GetWindow(old, GW_OWNER) == owner {
         DestroyWindow(old);
     }
+}
+
+pub unsafe fn open(owner: HWND, title: &str, preview_url: &str, local: Option<&WallpaperEntry>) {
+    close(owner);
+    let class = to_wide("LumaPreview");
     let instance = GetModuleHandleW(null());
     let wc = WNDCLASSW {
         hInstance: instance,
@@ -322,19 +383,48 @@ pub unsafe fn open(owner: HWND, title: &str, preview_url: &str, local: Option<&W
         ..std::mem::zeroed()
     };
     RegisterClassW(&wc);
+    let dpi = {
+        let d = GetDpiForWindow(owner);
+        if d == 0 {
+            96
+        } else {
+            d
+        }
+    };
     let mut r = std::mem::zeroed::<RECT>();
     GetWindowRect(owner, &mut r);
-    let width = (r.right - r.left - 80)
-        .clamp(380, 820)
-        .min(((r.bottom - r.top - 100) * 16 / 9).max(380));
-    let height = width * 9 / 16 + 38;
+    let mut work = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    let hmon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    if !hmon.is_null() {
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            work = mi.rcWork;
+        }
+    }
+    let work_w = (work.right - work.left).max(scale(380, dpi));
+    let work_h = (work.bottom - work.top).max(scale(260, dpi));
+    let min_w = scale(380, dpi);
+    let max_w = scale(820, dpi).min(work_w - scale(24, dpi)).max(min_w);
+    let caption_h = scale(38, dpi);
+    let width = (r.right - r.left - scale(80, dpi))
+        .clamp(min_w, max_w)
+        .min((((r.bottom - r.top - scale(100, dpi)).max(240)) * 16 / 9).max(min_w));
+    let height = (width * 9 / 16 + caption_h).min(work_h);
+    let x = ((r.left + r.right - width) / 2).clamp(work.left, (work.right - width).max(work.left));
+    let y = ((r.top + r.bottom - height) / 2).clamp(work.top, (work.bottom - height).max(work.top));
     let hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW,
         class.as_ptr(),
         to_wide("Luma   •   Loading preview…").as_ptr(),
         WS_OVERLAPPEDWINDOW,
-        (r.left + r.right - width) / 2,
-        (r.top + r.bottom - height) / 2,
+        x,
+        y,
         width,
         height,
         owner,
@@ -347,8 +437,10 @@ pub unsafe fn open(owner: HWND, title: &str, preview_url: &str, local: Option<&W
     }
     windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, 20, &1i32 as *const _ as _, 4);
     let (tx, rx) = mpsc::sync_channel(1);
+    let kind_hint = local.map(|e| e.wallpaper_type.to_ascii_lowercase());
     let mut popup = Box::new(Popup {
         title: title.to_owned(),
+        kind_hint: kind_hint.clone(),
         media: Media::Loading(rx),
     });
     let file = local.and_then(|e| e.main_file.as_deref());
@@ -359,7 +451,8 @@ pub unsafe fn open(owner: HWND, title: &str, preview_url: &str, local: Option<&W
         .to_ascii_lowercase();
     let video = if matches!(
         ext.as_str(),
-        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "wmv" | "avi"
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "wmv" | "avi" | "mpg" | "mpeg" | "ts" | "m2ts"
+            | "flv" | "ogv"
     ) {
         file.and_then(|path| movie(hwnd, path))
     } else {
@@ -369,28 +462,74 @@ pub unsafe fn open(owner: HWND, title: &str, preview_url: &str, local: Option<&W
         popup.caption(hwnd, "Local video · muted");
         popup.media = Media::Local(v);
         SetTimer(hwnd, 1, 400, None);
+    } else if let Some(p) = file
+        .filter(|_| matches!(ext.as_str(), "gif" | "png" | "jpg" | "jpeg" | "bmp" | "webp"))
+        .and_then(|path| {
+            Picture::local(path).or_else(|| {
+                if ext == "webp" {
+                    Picture::local_shell(path, width, height - caption_h)
+                } else {
+                    None
+                }
+            })
+        })
+    {
+        if let Some(first) = p.delays.first() {
+            popup.caption(hwnd, "Animated preview");
+            SetTimer(hwnd, 1, *first, None);
+        } else if ext == "webp" {
+            popup.caption(hwnd, "Still preview (WebP)");
+        } else {
+            popup.caption(hwnd, "Still image");
+        }
+        popup.media = Media::Still(p);
     } else {
         let path = if ext == "gif" {
-            file.map(Path::to_path_buf)
+            None
         } else {
             local.and_then(|e| e.preview_file.clone())
         };
-        let url = preview_url.to_owned();
-        std::thread::spawn(move || {
-            let data = path
-                .filter(|p| p.metadata().is_ok_and(|m| m.len() <= LIMIT as u64))
-                .and_then(|p| std::fs::read(p).ok())
-                .or_else(|| {
-                    (!url.is_empty())
-                        .then(|| crate::steam_api::download_bytes(&url, LIMIT).ok())
-                        .flatten()
-                });
-            let _ = tx.send(data);
-        });
-        SetTimer(hwnd, 1, 40, None);
+        if path.is_none() && preview_url.is_empty() {
+            let msg = match kind_hint.as_deref() {
+                Some("scene") => "No preview image available for this Scene project",
+                Some("web") => "No preview image available for this Web project",
+                _ => "No playable preview available",
+            };
+            popup.caption(hwnd, "Preview unavailable");
+            popup.media = Media::Failed(msg);
+        } else {
+            let url = preview_url.to_owned();
+            std::thread::spawn(move || {
+                let res = if let Some(p) = path {
+                    let is_webp = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("webp"));
+                    if !is_webp && p.metadata().is_ok_and(|m| m.len() <= LIMIT as u64) {
+                        if let Result::Ok(bytes) = std::fs::read(&p) {
+                            LoadResult::Bytes(bytes)
+                        } else {
+                            LoadResult::LocalFile(p)
+                        }
+                    } else {
+                        LoadResult::LocalFile(p)
+                    }
+                } else if !url.is_empty() {
+                    match crate::steam_api::download_bytes(&url, LIMIT) {
+                        Result::Ok(bytes) => LoadResult::Bytes(bytes),
+                        Err(_) => LoadResult::None,
+                    }
+                } else {
+                    LoadResult::None
+                };
+                let _ = tx.send(res);
+            });
+            SetTimer(hwnd, 1, 40, None);
+        }
     }
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(popup) as _);
     ShowWindow(hwnd, SW_SHOW);
+    windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
     UpdateWindow(hwnd);
 }
 

@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod audio;
 mod clip;
 mod desktop;
 mod import;
@@ -8,7 +9,8 @@ use std::{
     cell::RefCell,
     env, fs,
     mem::size_of,
-    path::PathBuf,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
     process::{Child, Command},
     ptr::{null, null_mut},
     time::{Duration, Instant},
@@ -25,6 +27,7 @@ use windows_sys::{
             SystemServices::GUID_CONSOLE_DISPLAY_STATE,
             Threading::{
                 CreateMutexW, GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+                CREATE_NO_WINDOW,
             },
         },
         UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
@@ -90,8 +93,39 @@ unsafe fn apply(h: HWND, b: isize) -> isize {
                 .unwrap_or("")
                 .to_ascii_lowercase()
                 .as_str(),
-            "mp4" | "mov" | "mkv" | "gif" | "webm" | "m4v" | "avi" | "webp"
+            "mp4"
+                | "mov"
+                | "mkv"
+                | "gif"
+                | "webm"
+                | "m4v"
+                | "avi"
+                | "webp"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "bmp"
+                | "wmv"
+                | "flv"
+                | "ts"
+                | "m2ts"
+                | "mpg"
+                | "mpeg"
+                | "ogv"
+                | "html"
+                | "htm"
+                | "pkg"
+                | "json"
         )
+    {
+        return 0;
+    }
+    if file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        && !file
+            .file_name()
+            .is_some_and(|f| f.eq_ignore_ascii_case("scene.json"))
     {
         return 0;
     }
@@ -106,6 +140,8 @@ const DISPLAY: windows_sys::core::GUID = GUID_CONSOLE_DISPLAY_STATE;
 struct Player {
     root: PathBuf,
     clip: Clip,
+    audio: audio::Audio,
+    fit: bool,
     canvas: HWND,
     job: Option<Child>,
     tray: HWND,
@@ -122,6 +158,12 @@ struct Player {
     custom: bool,
     next: Instant,
     taskbar: u32,
+}
+impl Player {
+    fn sync_sound(&mut self, restart: bool) {
+        let active = self.custom && !self.paused && !self.hidden && !self.slow;
+        self.audio.sync(&self.root, active, &self.clip, restart);
+    }
 }
 thread_local! {static PLAYER:RefCell<Option<Player>>=const{RefCell::new(None)};}
 fn state<T>(f: impl FnOnce(&mut Player) -> T) -> T {
@@ -187,6 +229,12 @@ unsafe fn menu(h: HWND) {
     };
     AppendMenuW(popup, busy, 1, wide(&label).as_ptr());
     let options = CreatePopupMenu();
+    AppendMenuW(
+        options,
+        check(state(|p| p.fit)) | busy,
+        17,
+        w!("Fit to screen and preserve next import"),
+    );
     AppendMenuW(options, busy, 9, w!("Smooth  •  30 fps…"));
     AppendMenuW(options, busy, 7, w!("Eco  •  half resolution, 15 fps…"));
     AppendMenuW(options, MF_SEPARATOR, 0, null());
@@ -210,6 +258,17 @@ unsafe fn menu(h: HWND) {
         AppendMenuW(popup, check(custom) | busy, 3, w!("My loop"));
     }
     AppendMenuW(popup, MF_SEPARATOR, 0, null());
+    let track = state(|p| p.custom && p.root.join("Mine.wav").is_file());
+    AppendMenuW(
+        popup,
+        check(track && state(|p| p.audio.enabled)) | if track { 0 } else { MF_GRAYED },
+        16,
+        if track {
+            w!("Wallpaper audio")
+        } else {
+            w!("Wallpaper audio  •  no track")
+        },
+    );
     AppendMenuW(popup, 0, 4, if paused { w!("Resume") } else { w!("Pause") });
     AppendMenuW(
         popup,
@@ -225,7 +284,12 @@ unsafe fn menu(h: HWND) {
     );
     AppendMenuW(popup, check(auto), 5, w!("Pause when desktop is covered"));
     let start_with_windows = env::current_exe().is_ok_and(|exe| startup::is_enabled(&exe));
-    AppendMenuW(popup, check(start_with_windows), 15, w!("Start with Windows"));
+    AppendMenuW(
+        popup,
+        check(start_with_windows),
+        15,
+        w!("Start with Windows"),
+    );
     AppendMenuW(popup, MF_SEPARATOR, 0, null());
     AppendMenuW(popup, 0, 6, w!("Exit Luma"));
     let mut pt = POINT::default();
@@ -246,6 +310,27 @@ unsafe fn menu(h: HWND) {
         PostMessageW(h, WM_COMMAND, id as usize, 0);
     }
 }
+fn load_fit(root: &Path) -> bool {
+    fs::read_to_string(root.join("display.txt")).is_ok_and(|s| s.trim().eq_ignore_ascii_case("fit"))
+}
+fn save_fit(root: &Path, fit: bool) {
+    let _ = fs::write(root.join("display.txt"), if fit { "fit" } else { "fill" });
+}
+fn same_guid(a: &windows_sys::core::GUID, b: &windows_sys::core::GUID) -> bool {
+    (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
+}
+fn swap_audio(root: &Path) {
+    let track = root.join("Mine.wav");
+    let pending = root.join("pending.wav");
+    if pending.is_file() {
+        if fs::rename(&pending, &track).is_err() {
+            let _ = fs::remove_file(&pending);
+            let _ = fs::remove_file(&track);
+        }
+    } else {
+        let _ = fs::remove_file(&track);
+    }
+}
 unsafe fn select(h: HWND, custom: bool) {
     let root = state(|p| p.root.clone());
     let Ok(clip) = Clip::open(&root.join(if custom { "Mine.luma" } else { "Moonrise.luma" }))
@@ -254,6 +339,8 @@ unsafe fn select(h: HWND, custom: bool) {
         return;
     };
     let canvas = state(|p| {
+        p.audio.stop();
+        p.audio = audio::Audio::default();
         p.clip = clip;
         p.custom = custom;
         p.paused = false;
@@ -273,9 +360,13 @@ unsafe fn start_import(h: HWND, src: Option<PathBuf>, rate: u32) {
         return;
     }
     let mut cmd = Command::new(env::current_exe().unwrap());
-    cmd.arg("--prepare")
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .arg("--prepare")
         .arg(rate.to_string())
         .arg(state(|p| p.seconds.to_string()));
+    if state(|p| p.fit) {
+        cmd.arg("--fit");
+    }
     if let Some(path) = src {
         cmd.arg(path);
     }
@@ -299,13 +390,31 @@ unsafe fn tick(h: HWND) {
         if prepared && !installed {
             let _ = fs::remove_file(root.join("pending.luma"));
         }
+        if installed {
+            let _ = fs::remove_file(root.join("pending.err"));
+            state(|p| {
+                p.audio.stop();
+                p.audio = audio::Audio::default();
+            });
+            swap_audio(&root);
+        } else {
+            let _ = fs::remove_file(root.join("pending.wav"));
+        }
         report(installed);
         if installed {
             select(h, true);
         } else if matches!(&result,Ok(status) if status.code()==Some(3)) {
             error("This loop exceeds the 256 MiB cache limit. Try a shorter duration or Eco. Your previous wallpaper is unchanged.");
         } else if !matches!(result,Ok(status) if status.code()==Some(2)) {
-            error("Import failed. Choose a local GIF or video and check that tools\\ffmpeg.exe is available. Your previous loop is unchanged.");
+            let detail = fs::read_to_string(root.join("pending.err"))
+                .ok()
+                .map(|s| import::sanitize_error(&s, 320))
+                .filter(|s| !s.is_empty());
+            let msg = match detail {
+                Some(reason) => format!("Import failed: {reason}\n\nYour previous wallpaper is unchanged."),
+                None => "Import failed. Check media format and renderer support.\n\nYour previous wallpaper is unchanged.".to_string(),
+            };
+            error(&msg);
         }
     }
     let battery = on_battery();
@@ -314,7 +423,8 @@ unsafe fn tick(h: HWND) {
     if state(|p| {
         let changed = p.hidden != hidden;
         p.hidden = hidden;
-        if (hidden || p.paused) && !p.clip.pixels.is_empty() {
+        p.sync_sound(false);
+        if (hidden || p.paused) && p.clip.has_buffers() {
             p.clip.release();
         }
         if changed {
@@ -348,10 +458,14 @@ unsafe fn frame(h: HWND) {
         }
         let (stride, step) = timing(p.clip.fps, p.slow, p.battery && p.save_power);
         let mut changed = false;
+        let mut wrapped = false;
         let mut failed = false;
         for _ in 0..stride {
             match p.clip.advance() {
                 Ok(draw) => {
+                    if p.clip.tick == 0 {
+                        wrapped = true;
+                    }
                     changed |= draw;
                     p.frames = p.frames.wrapping_add(1);
                 }
@@ -361,6 +475,9 @@ unsafe fn frame(h: HWND) {
                     break;
                 }
             }
+        }
+        if wrapped && !failed {
+            p.sync_sound(true);
         }
         p.next += step;
         if p.next <= now {
@@ -405,7 +522,7 @@ unsafe extern "system" fn controller(h: HWND, m: u32, a: usize, b: isize) -> isi
         FRAME_COUNT => return state(|p| p.frames as isize),
         WM_POWERBROADCAST if a as u32 == PBT_POWERSETTINGCHANGE && b != 0 => {
             let setting = &*(b as *const POWERBROADCAST_SETTING);
-            if setting.PowerSetting.data1 == DISPLAY.data1 && setting.DataLength == 4 {
+            if same_guid(&setting.PowerSetting, &DISPLAY) && setting.DataLength == 4 {
                 state(|p| p.display_off = setting.Data[0] == 0);
                 tick(h);
             }
@@ -429,14 +546,38 @@ unsafe extern "system" fn controller(h: HWND, m: u32, a: usize, b: isize) -> isi
             }
             2 | 3 => select(h, a == 3),
             4 => {
-                state(|p| p.paused = !p.paused);
+                state(|p| {
+                    p.paused = !p.paused;
+                    p.sync_sound(false);
+                });
                 notify(h, NIM_MODIFY);
             }
             5 => {
                 state(|p| p.auto = !p.auto);
                 tick(h);
             }
-            8 => state(|p| p.slow = !p.slow),
+            8 => state(|p| {
+                p.slow = !p.slow;
+                p.sync_sound(false);
+            }),
+            16 => state(|p| {
+                if p.custom && p.root.join("Mine.wav").is_file() {
+                    p.audio.enabled = !p.audio.enabled;
+                } else {
+                    p.audio.enabled = false;
+                }
+                p.sync_sound(false);
+            }),
+            17 => {
+                let (canvas, root, fit) = state(|p| {
+                    p.fit = !p.fit;
+                    (p.canvas, p.root.clone(), p.fit)
+                });
+                save_fit(&root, fit);
+                if !canvas.is_null() {
+                    InvalidateRect(canvas, null(), 0);
+                }
+            }
             15 => {
                 if let Ok(exe) = env::current_exe() {
                     let next = !startup::is_enabled(&exe);
@@ -454,6 +595,7 @@ unsafe extern "system" fn controller(h: HWND, m: u32, a: usize, b: isize) -> isi
             let c = state(|p| p.canvas);
             if !c.is_null() {
                 desktop::position(c);
+                InvalidateRect(c, null(), 0);
             }
         }
         WM_TIMER if a == 1 => frame(h),
@@ -462,6 +604,18 @@ unsafe extern "system" fn controller(h: HWND, m: u32, a: usize, b: isize) -> isi
             let win = FindWindowW(w!("LumaWorkshopMain"), null());
             if !win.is_null() {
                 PostMessageW(win, WM_CLOSE, 0, 0);
+            }
+            let (job, root) = state(|p| {
+                p.audio.stop();
+                (p.job.take(), p.root.clone())
+            });
+            if let Some(mut job) = job {
+                if matches!(job.try_wait(), Ok(None)) {
+                    let _ = job.kill();
+                    let _ = job.wait();
+                }
+                let _ = fs::remove_file(root.join("pending.luma"));
+                let _ = fs::remove_file(root.join("pending.wav"));
             }
             WTSUnRegisterSessionNotification(h);
             notify(h, NIM_DELETE);
@@ -501,6 +655,11 @@ fn main() {
             if guard.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
                 std::process::exit(1)
             }
+            let mut args = args.peekable();
+            let fit = args.peek().is_some_and(|s| s == "--fit");
+            if fit {
+                args.next();
+            }
             let Some(path) = args
                 .next()
                 .map(PathBuf::from)
@@ -508,9 +667,19 @@ fn main() {
             else {
                 std::process::exit(2)
             };
+            let err_file = root.join("pending.err");
+            let _ = fs::remove_file(&err_file);
             let dest = root.join("pending.luma");
-            if let Err(e) = import::encode(&root, &path, rate, seconds, &dest) {
+            if let Err(e) = import::encode(&root, &path, rate, seconds, &dest, fit) {
                 let _ = fs::remove_file(dest);
+                let _ = fs::remove_file(root.join("pending.wav"));
+                let msg = if e.kind() == std::io::ErrorKind::FileTooLarge {
+                    "This loop exceeds the 256 MiB cache limit. Try a shorter duration or Eco.".to_string()
+                } else {
+                    import::sanitize_error(&e.to_string(), 360)
+                };
+                let _ = fs::write(&err_file, &msg);
+                eprintln!("{msg}");
                 std::process::exit(if e.kind() == std::io::ErrorKind::FileTooLarge {
                     3
                 } else {
@@ -563,9 +732,12 @@ fn main() {
             return;
         };
         let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let fit = load_fit(&root);
         PLAYER.with(|s| {
             s.replace(Some(Player {
                 root,
+                audio: audio::Audio::default(),
+                fit,
                 clip,
                 canvas: null_mut(),
                 paused: false,
@@ -650,4 +822,39 @@ fn battery_preserves_time() {
     assert_eq!(skip, 2);
     assert_eq!(d, Duration::from_secs_f64(1. / 12.));
     assert_eq!(timing(24, true, true), (1, d));
+}
+#[test]
+fn fit_persists_and_swap_audio_replaces_or_clears() {
+    let root = env::temp_dir().join(format!(
+        "luma-main-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    assert!(!load_fit(&root));
+    save_fit(&root, true);
+    assert!(load_fit(&root));
+    save_fit(&root, false);
+    assert!(!load_fit(&root));
+
+    fs::write(root.join("Mine.wav"), b"old").unwrap();
+    fs::write(root.join("pending.wav"), b"new").unwrap();
+    swap_audio(&root);
+    assert_eq!(fs::read(root.join("Mine.wav")).unwrap(), b"new");
+    assert!(!root.join("pending.wav").exists());
+
+    // Switching to an audio-less wallpaper clears stale Mine.wav.
+    swap_audio(&root);
+    assert!(!root.join("Mine.wav").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+#[test]
+fn same_guid_checks_all_fields() {
+    let mut other = DISPLAY;
+    other.data4[7] ^= 1;
+    assert!(same_guid(&DISPLAY, &DISPLAY));
+    assert!(!same_guid(&DISPLAY, &other));
 }

@@ -280,3 +280,25 @@ unsafe fn render_gp_image_cover(
 
     Some(OwnedBitmap { hbitmap })
 }
+
+pub fn library_thumbnail(path:&Path,w:i32,h:i32,bg:u32)->Option<OwnedBitmap> {
+    if let Some(image)=decode_file_to_thumbnail(path,w,h,bg){return Some(image);}
+    use windows::{core::PCWSTR,Win32::{Foundation::SIZE,System::Com::*,UI::Shell::{IShellItemImageFactory,SHCreateItemFromParsingName,SIIGBF_THUMBNAILONLY}}};
+    use std::os::windows::ffi::OsStrExt;
+    let wide:Vec<_>=path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let init=CoInitializeEx(None,COINIT_APARTMENTTHREADED);
+        let result=(||{
+            let factory:IShellItemImageFactory=SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()),None).ok()?;
+            let raw=factory.GetImage(SIZE{cx:w,cy:w},SIIGBF_THUMBNAILONLY).ok()?;
+            let bmp=OwnedBitmap{hbitmap:raw.0};
+            let mut gp=null_mut();
+            if windows_sys::Win32::Graphics::GdiPlus::GdipCreateBitmapFromHBITMAP(bmp.hbitmap,null_mut(),&mut gp)!=0 || gp.is_null(){return None;}
+            let result=render_gp_image_cover(gp.cast(),w,h,bg);
+            GdipDisposeImage(gp.cast());
+            result
+        })();
+        if init.is_ok(){CoUninitialize();}
+        result
+    }
+}
