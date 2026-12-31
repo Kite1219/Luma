@@ -141,6 +141,7 @@ struct Player {
     root: PathBuf,
     clip: Clip,
     audio: audio::Audio,
+    track: audio::Track,
     fit: bool,
     canvas: HWND,
     job: Option<Child>,
@@ -258,16 +259,23 @@ unsafe fn menu(h: HWND) {
         AppendMenuW(popup, check(custom) | busy, 3, w!("My loop"));
     }
     AppendMenuW(popup, MF_SEPARATOR, 0, null());
-    let track = state(|p| p.custom && p.root.join("Mine.wav").is_file());
+    let (track, slow, enabled) = state(|p| (p.track, p.slow, p.audio.enabled));
+    let label = match track {
+        audio::Track::Missing => w!("Wallpaper audio  •  no track"),
+        audio::Track::Silent => w!("Wallpaper audio  •  silent track"),
+        audio::Track::Available if slow => w!("Wallpaper audio  •  muted at half speed"),
+        audio::Track::Available => w!("Wallpaper audio"),
+    };
     AppendMenuW(
         popup,
-        check(track && state(|p| p.audio.enabled)) | if track { 0 } else { MF_GRAYED },
+        check(enabled)
+            | if track == audio::Track::Available && !slow {
+                0
+            } else {
+                MF_GRAYED
+            },
         16,
-        if track {
-            w!("Wallpaper audio")
-        } else {
-            w!("Wallpaper audio  •  no track")
-        },
+        label,
     );
     AppendMenuW(popup, 0, 4, if paused { w!("Resume") } else { w!("Pause") });
     AppendMenuW(
@@ -310,6 +318,15 @@ unsafe fn menu(h: HWND) {
         PostMessageW(h, WM_COMMAND, id as usize, 0);
     }
 }
+fn load_auto(root: &Path) -> bool {
+    !fs::read_to_string(root.join("pause-on-cover.txt")).is_ok_and(|s| s.trim() == "off")
+}
+fn save_auto(root: &Path, auto: bool) -> std::io::Result<()> {
+    fs::write(
+        root.join("pause-on-cover.txt"),
+        if auto { "on" } else { "off" },
+    )
+}
 fn load_fit(root: &Path) -> bool {
     fs::read_to_string(root.join("display.txt")).is_ok_and(|s| s.trim().eq_ignore_ascii_case("fit"))
 }
@@ -343,6 +360,7 @@ unsafe fn select(h: HWND, custom: bool) {
         p.audio = audio::Audio::default();
         p.clip = clip;
         p.custom = custom;
+        p.track = audio::track(&root, custom);
         p.paused = false;
         p.canvas
     });
@@ -444,6 +462,11 @@ unsafe fn tick(h: HWND) {
         notify(h, NIM_MODIFY);
     }
     let canvas = state(|p| p.canvas);
+    // Recover a stalled frame timer without waking paused or hidden playback.
+    if state(|p| !p.hidden && !p.paused && p.next.elapsed().as_secs() >= 1) {
+        state(|p| p.next = Instant::now());
+        SetTimer(h, 1, 20, None);
+    }
     if IsWindow(canvas) == 0 {
         let new = desktop::attach();
         state(|p| p.canvas = new);
@@ -553,21 +576,34 @@ unsafe extern "system" fn controller(h: HWND, m: u32, a: usize, b: isize) -> isi
                 notify(h, NIM_MODIFY);
             }
             5 => {
-                state(|p| p.auto = !p.auto);
+                if state(|p| {
+                    p.auto = !p.auto;
+                    save_auto(&p.root, p.auto)
+                })
+                .is_err()
+                {
+                    error("Luma couldn't save the pause setting. It will apply for this session only.");
+                }
                 tick(h);
             }
             8 => state(|p| {
                 p.slow = !p.slow;
                 p.sync_sound(false);
             }),
-            16 => state(|p| {
-                if p.custom && p.root.join("Mine.wav").is_file() {
-                    p.audio.enabled = !p.audio.enabled;
-                } else {
-                    p.audio.enabled = false;
+            16 => {
+                let failed = state(|p| {
+                    if p.track != audio::Track::Available || p.slow {
+                        return false;
+                    }
+                    let enable = !p.audio.enabled;
+                    p.audio.enabled = enable;
+                    p.sync_sound(false);
+                    enable && !p.audio.enabled
+                });
+                if failed {
+                    error("Windows couldn't play the wallpaper audio. Check your output device or reimport the video.");
                 }
-                p.sync_sound(false);
-            }),
+            }
             17 => {
                 let (canvas, root, fit) = state(|p| {
                     p.fit = !p.fit;
@@ -674,7 +710,8 @@ fn main() {
                 let _ = fs::remove_file(dest);
                 let _ = fs::remove_file(root.join("pending.wav"));
                 let msg = if e.kind() == std::io::ErrorKind::FileTooLarge {
-                    "This loop exceeds the 256 MiB cache limit. Try a shorter duration or Eco.".to_string()
+                    "This loop exceeds the 256 MiB cache limit. Try a shorter duration or Eco."
+                        .to_string()
                 } else {
                     import::sanitize_error(&e.to_string(), 360)
                 };
@@ -733,6 +770,8 @@ fn main() {
         };
         let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
         let fit = load_fit(&root);
+        let auto = load_auto(&root);
+        let track = audio::track(&root, custom);
         PLAYER.with(|s| {
             s.replace(Some(Player {
                 root,
@@ -741,7 +780,8 @@ fn main() {
                 clip,
                 canvas: null_mut(),
                 paused: false,
-                auto: true,
+                auto,
+                track,
                 slow: false,
                 display_off: false,
                 frames: 0,
@@ -834,6 +874,11 @@ fn fit_persists_and_swap_audio_replaces_or_clears() {
             .as_nanos()
     ));
     fs::create_dir_all(&root).unwrap();
+    assert!(load_auto(&root));
+    save_auto(&root, false).unwrap();
+    assert!(!load_auto(&root));
+    save_auto(&root, true).unwrap();
+    assert!(load_auto(&root));
     assert!(!load_fit(&root));
     save_fit(&root, true);
     assert!(load_fit(&root));

@@ -78,14 +78,62 @@ fn build_open_command(path: &Path) -> Option<Vec<u16>> {
     cmd.extend("\" type waveaudio alias lumatrack\0".encode_utf16());
     Some(cmd)
 }
-fn query_length_ms() -> Option<u64> {
+fn query_ms(command: &str) -> Option<u64> {
     let mut buf = [0u16; 64];
-    if !send_wide(&wide("status lumatrack length"), Some(&mut buf)) {
+    if !send_wide(&wide(command), Some(&mut buf)) {
         return None;
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16(&buf[..end]).ok()?.trim().parse().ok()
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Track {
+    Missing,
+    Silent,
+    Available,
+}
+
+// Luma imports signed 16-bit PCM. Ignore metadata, including FFmpeg's LIST chunk.
+fn has_signal(mut f: fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut header = [0; 12];
+    f.read_exact(&mut header)?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+        return Ok(true);
+    }
+    loop {
+        let mut chunk = [0; 8];
+        f.read_exact(&mut chunk)?;
+        let len = u32::from_le_bytes(chunk[4..].try_into().unwrap()) as usize;
+        if &chunk[..4] != b"data" {
+            f.seek(SeekFrom::Current((len + len % 2) as i64))?;
+            continue;
+        }
+        let mut left = len;
+        let mut buf = [0; 8192];
+        while left > 0 {
+            let n = left.min(buf.len());
+            f.read_exact(&mut buf[..n])?;
+            if buf[..n].iter().any(|&v| v != 0) {
+                return Ok(true);
+            }
+            left -= n;
+        }
+        return Ok(false);
+    }
+}
+pub fn track(root: &Path, custom: bool) -> Track {
+    if !custom {
+        return Track::Missing;
+    }
+    match fs::File::open(root.join("Mine.wav")).and_then(has_signal) {
+        Ok(true) => Track::Available,
+        Ok(false) => Track::Silent,
+        Err(_) => Track::Missing,
+    }
+}
+
 #[derive(Default)]
 pub struct Audio {
     pub enabled: bool,
@@ -128,7 +176,7 @@ impl Audio {
                 self.enabled = false;
                 return;
             }
-            self.length_ms = query_length_ms();
+            self.length_ms = query_ms("status lumatrack length");
         }
         let mut pos = clip.tick as u64 * 1000 / clip.fps as u64;
         if let Some(len) = self.length_ms {
@@ -203,7 +251,17 @@ mod tests {
     #[test]
     fn audio_starts_muted_and_releases_on_pause() {
         let root = TempDir::new("audio");
-        write_wav(&root.0.join("Mine.wav"), 1000);
+        let path = root.0.join("Mine.wav");
+        assert_eq!(track(&root.0, true), Track::Missing);
+        write_wav(&path, 1000);
+        assert_eq!(track(&root.0, true), Track::Silent);
+        let mut data = fs::read(&path).unwrap();
+        for v in data[44..].iter_mut().step_by(4) {
+            *v = 1;
+        }
+        fs::write(&path, data).unwrap();
+        assert_eq!(track(&root.0, true), Track::Available);
+        assert_eq!(track(&root.0, false), Track::Missing);
         let clip = Clip::open(Path::new("Moonrise.luma")).unwrap();
         let mut audio = Audio::default();
         audio.sync(&root.0, true, &clip, false);
@@ -212,6 +270,8 @@ mod tests {
         audio.sync(&root.0, true, &clip, false);
         assert!(audio.playing);
         assert_eq!(audio.length_ms, Some(1000));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(query_ms("status lumatrack position").unwrap() > 0);
         audio.sync(&root.0, false, &clip, false);
         assert!(!audio.playing);
         assert_eq!(audio.length_ms, None);

@@ -4,7 +4,7 @@ Play a video, GIF, or experimental Scene or Web wallpaper behind your desktop ic
 
 **[Download Luma for Windows](https://github.com/Kite1219/Luma/releases/latest/download/Luma-win-x64.zip)** · [Release notes](https://github.com/Kite1219/Luma/releases/latest) · [Report an issue](https://github.com/Kite1219/Luma/issues)
 
-**3.88 MiB of private resident RAM** in a [15-second playback test](#memory-and-performance). Total working set peaked at 23.24 MiB including shared pages. Close the Workshop and its entire process exits. Only the tray player stays running, and it pauses drawing when a game or maximized window covers the desktop.
+**3.88 MiB of private resident RAM** in a [15-second playback test](#memory-and-performance). Total working set peaked at 23.24 MiB including shared pages. Close the Workshop and its entire process exits. Only the tray player stays running, and by default it pauses drawing when a game or maximized window covers the desktop. Turn off **Pause when desktop is covered** in the tray to keep playing. Luma remembers this setting after a restart.
 
 ![Luma Workshop showing landscape wallpapers with resolution, ratings, download sizes and page controls](docs/gallery.png)
 
@@ -45,7 +45,7 @@ These loops do **not** respond to the mouse or live audio, and clocks show the t
 
 ## Audio and display fitting
 
-- **Audio:** Videos are muted by default. To hear a video's sound, enable **Wallpaper audio** from the tray menu. Audio stops when playback is paused, the desktop is covered, Windows is locked, the screen turns off, or you switch wallpapers or exit. Reimport videos that were prepared with an earlier version to make their audio available.
+- **Audio:** Videos are muted by default. To hear a video's sound, enable **Wallpaper audio** from the tray menu. The tray identifies silent tracks and missing audio. Half speed mutes sound. Audio stops when playback pauses, Windows locks, the screen turns off, or you switch wallpapers or exit. Reimport videos that were prepared with an earlier version to make their audio available.
 - **Fill (default):** Scales the wallpaper to cover the primary monitor and crops the edges.
 - **Fit:** Enable **Fit to screen and preserve next import** under the tray menu's **Import options** to show the entire image with black bars where needed. Uncheck it to return to Fill.
 - Both modes preserve the aspect ratio on portrait, landscape and ultrawide displays, adapt when the display changes, and remember your choice. Reimport an existing wallpaper after switching modes for the best result.
